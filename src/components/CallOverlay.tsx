@@ -167,8 +167,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   }, [call.localStream, call.remoteStream]);
 
   // Meteran level suara mikrofon lokal real-time (hanya AnalyserNode, TIDAK disambungkan ke speaker agar bebas gema)
+  const isActiveCallPhase = call.phase !== 'incoming';
   useEffect(() => {
-    if (call.phase === 'incoming' || !call.localStream || call.isMuted) {
+    if (!isActiveCallPhase || !call.localStream || call.isMuted) {
       setMicLevel(0);
       return;
     }
@@ -239,7 +240,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       }
       setMicLevel(0);
     };
-  }, [call.localStream, call.isMuted, call.phase]);
+  }, [call.localStream, call.isMuted, isActiveCallPhase]);
 
   const isVideo = call.callType === 'video';
   const isIncomingRinging = call.phase === 'incoming' && !shakeStopped;
@@ -370,7 +371,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         </div>
       </div>
     ) : (
-    <div className="fixed inset-0 z-[9999] bg-[#0b141a] text-white flex flex-col justify-between overflow-hidden select-none">
+    <div
+      data-wattapps-call-screen={call.phase}
+      className="fixed inset-0 z-[9999] bg-[#0b141a] text-white flex flex-col justify-between overflow-hidden select-none"
+    >
       {/* Background / Remote Full-Screen Video */}
       {showRemoteVideo ? (
         <video

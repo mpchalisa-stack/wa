@@ -450,6 +450,18 @@ export default function App() {
   const wakeAndSyncPeerRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
   const prewarmedCallStreamRef = useRef<MediaStream | null>(null);
   const postConnectAudioTimersRef = useRef<number[]>([]);
+  const ringReadinessTimerRef = useRef<number | null>(null);
+  const ringNotifiedCallIdsRef = useRef<Set<string>>(new Set());
+  const micPrewarmInFlightRef = useRef<Promise<MediaStream | null> | null>(null);
+  const isIncomingCallOpenRef = useRef<boolean>(false);
+  const incomingCallRingMetaRef = useRef<{
+    callId: string;
+    callerId: string;
+    callerName: string;
+    callerAvatar: string;
+    callType: CallType;
+    isVideo: boolean;
+  } | null>(null);
 
   const LOADING_IDENTITY_LABEL = 'Memuat identitas...';
 
@@ -792,9 +804,18 @@ export default function App() {
           el.muted = !isSpeakerOnRef.current;
           el.play().catch((err) => {
             console.warn(
-              '[WattappsAU WebRTC Audio] Autoplay diblokir, mencoba ulang saat sentuhan:',
+              '[WattappsAU WebRTC Audio] Autoplay diblokir, mencoba fallback AudioContext & sentuhan:',
               err
             );
+            try {
+              connectRemoteStreamToAudioContext(remoteStream);
+              const ctx = callAudioCtxRef.current;
+              if (ctx && ctx.state === 'suspended') {
+                void ctx.resume().catch(() => {});
+              }
+            } catch {
+              // ignore
+            }
             const unlockOnGesture = () => {
               try {
                 const currentEl =
@@ -825,7 +846,7 @@ export default function App() {
         }
       };
 
-      // 1. Blok try/catch terpisah: tempelkan remoteStream ke <audio id="remoteAudio"> lalu putar segera
+      // 1. Tempelkan remoteStream ke <audio id="remoteAudio"> (muted=false, volume=1) lalu putar segera
       try {
         if (audioEl) {
           if (forceRebind) {
@@ -843,18 +864,7 @@ export default function App() {
         console.warn('[WattappsAU WebRTC Audio] Gagal menempelkan remoteAudio.srcObject:', err);
       }
 
-      // 2. Blok try/catch terpisah: hubungkan remoteStream ke Web Audio API (AudioContext) tanpa mengganggu handshake panggilan
-      try {
-        connectRemoteStreamToAudioContext(remoteStream);
-        const ctx = callAudioCtxRef.current;
-        if (ctx && ctx.state === 'suspended') {
-          void ctx.resume().catch(() => {});
-        }
-      } catch (err) {
-        console.warn('[WattappsAU WebRTC Audio] AudioContext backup gagal:', err);
-      }
-
-      // Paksa pemutaran & sambung ulang AudioContext secara aman jika track audio masuk belakangan atau baru unmute
+      // Paksa pemutaran secara aman jika track audio masuk belakangan atau baru unmute
       remoteStream.onaddtrack = () => {
         try {
           remoteStream.getAudioTracks().forEach((track) => {
@@ -864,20 +874,10 @@ export default function App() {
           // ignore
         }
         tryPlayRemoteAudio();
-        try {
-          connectRemoteStreamToAudioContext(remoteStream);
-        } catch {
-          // ignore
-        }
       };
       remoteStream.getAudioTracks().forEach((track) => {
         track.onunmute = () => {
           tryPlayRemoteAudio();
-          try {
-            connectRemoteStreamToAudioContext(remoteStream);
-          } catch {
-            // ignore
-          }
         };
       });
     },
@@ -924,6 +924,9 @@ export default function App() {
   useEffect(() => {
     isExitedRef.current = isExited;
   }, [isExited]);
+  useEffect(() => {
+    isIncomingCallOpenRef.current = isIncomingCallOpen;
+  }, [isIncomingCallOpen]);
   useEffect(() => {
     backGuardStateRef.current = {
       activeTab,
@@ -1368,6 +1371,7 @@ export default function App() {
     incomingCallRef.current = next;
     setIncomingCall(next);
     if (next) {
+      isIncomingCallOpenRef.current = true;
       setIsIncomingCallOpen(true);
       persistIncomingCallState({
         callId: next.callId,
@@ -1380,6 +1384,7 @@ export default function App() {
         timestamp: next.timestamp || Date.now(),
       });
     } else {
+      isIncomingCallOpenRef.current = false;
       setIsIncomingCallOpen(false);
       clearPersistedIncomingCallState();
     }
@@ -1415,6 +1420,11 @@ export default function App() {
         postConnectAudioTimersRef.current.forEach((tid) => window.clearTimeout(tid));
         postConnectAudioTimersRef.current = [];
       }
+      if (ringReadinessTimerRef.current !== null) {
+        window.clearTimeout(ringReadinessTimerRef.current);
+        ringReadinessTimerRef.current = null;
+      }
+      incomingCallRingMetaRef.current = null;
 
       const prewarmed = prewarmedCallStreamRef.current;
       if (prewarmed) {
@@ -1443,6 +1453,7 @@ export default function App() {
       const currentIncoming = incomingCallRef.current;
       setPersistentIncomingCall(null);
       clearPersistedIncomingCallState();
+      isIncomingCallOpenRef.current = false;
       setIsIncomingCallOpen(false);
 
       const rt = callRuntimeRef.current;
@@ -1771,52 +1782,257 @@ export default function App() {
     [setPersistentIncomingCall]
   );
 
-  // Pastikan stream mikrofon aktif siap & notifyAppReadyForCall baru dipanggil setelah layar tampil + izin/stream mikrofon terverifikasi
-  const prepareIncomingCallReady = useCallback(async (expectedCallId?: string) => {
-    const isStillRinging = () => {
-      if (callRuntimeRef.current?.connectedAt) return false;
-      if (expectedCallId) {
-        return Boolean(
-          pendingCallRef.current?.callId === expectedCallId ||
-            incomingCallRef.current?.callId === expectedCallId ||
-            callRuntimeRef.current?.callId === expectedCallId
-        );
+  // Mulai dering & notifyAppReadyForCall() HANYA setelah seluruh parameter terpenuhi:
+  // (a) PeerJS / signaling open & terhubung, (b) stream mikrofon lokal aktif (live & enabled) + terpasang ke call/sender,
+  // (c) elemen <audio id="remoteAudio"> siap (muted=false, volume=1), (d) UI/layar panggilan masuk sudah tampil penuh.
+  const prepareIncomingCallReady = useCallback(
+    async (
+      expectedCallId?: string,
+      ringMetaOverride?: {
+        callId: string;
+        callerId: string;
+        callerName: string;
+        callerAvatar: string;
+        callType: CallType;
+        isVideo: boolean;
       }
-      return Boolean(
-        incomingCallRef.current || pendingCallRef.current || readPersistedIncomingCallState()
-      );
-    };
+    ) => {
+      if (ringMetaOverride) {
+        incomingCallRingMetaRef.current = ringMetaOverride;
+      }
 
-    const reconnectPromise =
-      !peerManagerRef.current || peerStateRef.current !== 'online'
-        ? wakeAndSyncPeerRef.current(true).catch(() => {})
-        : Promise.resolve();
+      if (ringReadinessTimerRef.current !== null) {
+        window.clearTimeout(ringReadinessTimerRef.current);
+        ringReadinessTimerRef.current = null;
+      }
 
-    let micReady = false;
-    try {
-      const probeStream = await ensureReadyAudioStream(null, true);
-      micReady = probeStream.getAudioTracks().some((t) => t.readyState === 'live' && t.enabled);
-      // Lepas segera track probe agar saat tombol Angkat ditekan, getUserMedia() mendapat hardware mikrofon yang bersih & segar
-      probeStream.getTracks().forEach((t) => {
+      const isStillRinging = () => {
+        if (callRuntimeRef.current?.connectedAt) return false;
+        if (expectedCallId) {
+          return Boolean(
+            pendingCallRef.current?.callId === expectedCallId ||
+              incomingCallRef.current?.callId === expectedCallId ||
+              callRuntimeRef.current?.callId === expectedCallId
+          );
+        }
+        return Boolean(
+          incomingCallRef.current || pendingCallRef.current || readPersistedIncomingCallState()
+        );
+      };
+
+      if (!isStillRinging()) return;
+
+      // (a) Pastikan instance PeerJS / signaling berstatus open & connected
+      const manager = peerManagerRef.current;
+      let signalingReady = Boolean(manager && manager.isSignalingReady());
+      if (!signalingReady && manager) {
         try {
-          t.stop();
+          await Promise.race([
+            manager.ensurePeerOpen(3500),
+            wakeAndSyncPeerRef.current(true).catch(() => {}),
+          ]);
         } catch {
-          // ignore
+          // retry via readiness loop
+        }
+        signalingReady = manager.isSignalingReady();
+      }
+
+      if (!isStillRinging()) return;
+
+      // (b) Pastikan stream mikrofon lokal aktif (readyState === 'live' & enabled === true) & tersimpan/terpasang
+      let activeMicStream: MediaStream | null =
+        callRuntimeRef.current?.localStream || prewarmedCallStreamRef.current || null;
+      const hasLivePrewarmed = Boolean(
+        activeMicStream &&
+          activeMicStream.getAudioTracks().some((t) => t.readyState === 'live')
+      );
+
+      if (!hasLivePrewarmed) {
+        if (!micPrewarmInFlightRef.current) {
+          micPrewarmInFlightRef.current = ensureReadyAudioStream(null, true)
+            .then((stream) => {
+              stream.getAudioTracks().forEach((t) => {
+                t.enabled = true;
+              });
+              return stream;
+            })
+            .catch((err) => {
+              console.warn('[WattappsAU Call] Pra-cek mikrofon panggilan masuk gagal/ditunda:', err);
+              return null;
+            })
+            .finally(() => {
+              micPrewarmInFlightRef.current = null;
+            });
+        }
+        activeMicStream = await micPrewarmInFlightRef.current;
+      }
+
+      if (!isStillRinging()) {
+        if (activeMicStream && !callRuntimeRef.current && !prewarmedCallStreamRef.current) {
+          activeMicStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // ignore
+            }
+          });
+        }
+        return;
+      }
+
+      let micReady = false;
+      if (activeMicStream) {
+        const liveAudioTracks = activeMicStream
+          .getAudioTracks()
+          .filter((t) => t.readyState === 'live');
+        liveAudioTracks.forEach((t) => {
+          t.enabled = true;
+        });
+
+        if (liveAudioTracks.length > 0) {
+          prewarmedCallStreamRef.current = activeMicStream;
+          syncWindowAudioTracks(liveAudioTracks, true);
+
+          const currentRt = callRuntimeRef.current;
+          if (currentRt && currentRt.direction === 'incoming') {
+            currentRt.localStream = activeMicStream;
+          }
+
+          const activeMediaCall = currentRt?.mediaCall || incomingCallRef.current?.call || null;
+          if (activeMediaCall) {
+            const pc = getMediaCallPeerConnection(activeMediaCall);
+            if (pc) {
+              ensureLocalAudioTracksAttached(activeMediaCall, activeMicStream, false);
+              const audioSenderReady =
+                typeof pc.getSenders === 'function'
+                  ? pc
+                      .getSenders()
+                      .some(
+                        (s) =>
+                          s.track?.kind === 'audio' &&
+                          s.track.readyState === 'live' &&
+                          s.track.enabled === true
+                      )
+                  : true;
+              micReady = audioSenderReady;
+            } else {
+              // MediaConnection masuk sebelum call.answer(localStream): stream aktif siap dipasang saat answer()
+              micReady = liveAudioTracks.some((t) => t.readyState === 'live' && t.enabled === true);
+            }
+          } else {
+            micReady = liveAudioTracks.some((t) => t.readyState === 'live' && t.enabled === true);
+          }
+
+          const resolvedCallId = expectedCallId || currentRt?.callId || incomingCallRef.current?.callId;
+          setActiveCallUI((prev) =>
+            prev && (!resolvedCallId || prev.callId === resolvedCallId) && prev.phase === 'incoming'
+              ? { ...prev, localStream: activeMicStream }
+              : prev
+          );
+        }
+      }
+
+      // (c) Pastikan elemen <audio id="remoteAudio"> siap (muted = false, volume = 1)
+      const audioEl =
+        remoteCallAudioRef.current ||
+        (typeof document !== 'undefined'
+          ? (document.getElementById('remoteAudio') as HTMLAudioElement | null)
+          : null);
+      if (audioEl) {
+        audioEl.muted = false;
+        audioEl.volume = 1.0;
+      }
+      const audioElReady = Boolean(audioEl && audioEl.muted === false && audioEl.volume === 1);
+
+      // (d) Tunggu 1 animation frame lalu verifikasi layar panggilan masuk sudah tampil penuh di DOM
+      await new Promise<void>((resolve) => {
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => resolve());
+        } else {
+          resolve();
         }
       });
-    } catch (err) {
-      console.warn('[WattappsAU Call] Pra-cek mikrofon panggilan masuk gagal/ditunda:', err);
-    }
 
-    await reconnectPromise;
-    if (!micReady || !isStillRinging()) return;
+      if (!isStillRinging()) return;
 
-    window.requestAnimationFrame(() => {
-      if (isStillRinging()) {
+      const uiFullscreenReady = Boolean(
+        isIncomingCallOpenRef.current &&
+          (typeof document === 'undefined' ||
+            document.querySelector('[data-wattapps-call-screen="incoming"]'))
+      );
+
+      if (signalingReady && micReady && audioElReady && uiFullscreenReady) {
+        const meta =
+          incomingCallRingMetaRef.current ||
+          (incomingCallRef.current
+            ? {
+                callId: incomingCallRef.current.callId,
+                callerId: incomingCallRef.current.callerId,
+                callerName: incomingCallRef.current.callerName,
+                callerAvatar: incomingCallRef.current.callerAvatar,
+                callType: incomingCallRef.current.isVideo ? ('video' as CallType) : ('audio' as CallType),
+                isVideo: incomingCallRef.current.isVideo,
+              }
+            : pendingCallRef.current
+            ? {
+                callId: pendingCallRef.current.callId,
+                callerId: pendingCallRef.current.peerId,
+                callerName: pendingCallRef.current.peerName,
+                callerAvatar: pendingCallRef.current.peerAvatar,
+                callType: pendingCallRef.current.callType,
+                isVideo: pendingCallRef.current.callType === 'video',
+              }
+            : null);
+
+        if (meta && !ringNotifiedCallIdsRef.current.has(meta.callId)) {
+          ringNotifiedCallIdsRef.current.add(meta.callId);
+          startIncomingRingtone();
+          notifyAndroidIncomingCallOnce(meta.callId, meta.callerName, meta.isVideo);
+          if (meta.callerId && meta.callerId !== 'android-fcm-call') {
+            showIncomingWebNotification({
+              title: meta.callerName,
+              body: meta.isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
+              icon: meta.callerAvatar || '/icon-512.png',
+              tag: `wattapps-call-${meta.callerId}`,
+              isCall: true,
+              data: {
+                action: 'ANSWER_CALL',
+                kind: 'call',
+                callerId: meta.callerId,
+                callerName: meta.callerName,
+                callerAvatar: meta.callerAvatar,
+                fromId: meta.callerId,
+                fromName: meta.callerName,
+                callId: meta.callId,
+                callType: meta.callType,
+                isVideo: meta.isVideo,
+              },
+              onClick: () => {
+                forceShowIncomingCallModal({
+                  callerId: meta.callerId,
+                  callerName: meta.callerName,
+                  callId: meta.callId,
+                  callType: meta.callType,
+                  isVideo: meta.isVideo,
+                });
+              },
+            });
+          }
+        }
         notifyAndroidBridgeAppReadyForCall();
+        return;
       }
-    });
-  }, []);
+
+      // Salah satu parameter belum terpenuhi -> tahan status siap dering dan periksa ulang hingga seluruh parameter terpenuhi
+      ringReadinessTimerRef.current = window.setTimeout(() => {
+        ringReadinessTimerRef.current = null;
+        if (isStillRinging()) {
+          void prepareIncomingCallReady(expectedCallId, ringMetaOverride);
+        }
+      }, 250);
+    },
+    [forceShowIncomingCallModal, notifyAndroidIncomingCallOnce]
+  );
 
   // Pengecekan ulang 600 ms & 1500 ms setelah panggilan tersambung:
   // pastikan audioTrack.enabled === true dan sender.track mengarah ke audioTrack aktif (bukan null/ended/muted)
@@ -1845,10 +2061,15 @@ export default function App() {
               : [];
             const primaryLocalTrack = currentLocalLive[0] || null;
 
-            if (!rt.localStream || !primaryLocalTrack || primaryLocalTrack.muted) {
+            if (!rt.localStream || !primaryLocalTrack) {
               needsAudioRepair = true;
-            } else if (!mutedByUser && primaryLocalTrack.enabled === false) {
-              primaryLocalTrack.enabled = true;
+            } else {
+              currentLocalLive.forEach((track) => {
+                if (!mutedByUser && track.enabled === false) {
+                  track.enabled = true;
+                }
+              });
+              syncWindowAudioTracks(currentLocalLive, true);
             }
 
             if (pc && typeof pc.getSenders === 'function') {
@@ -1870,7 +2091,6 @@ export default function App() {
                     !track ||
                     track !== primaryLocalTrack ||
                     track.readyState !== 'live' ||
-                    track.muted ||
                     (!mutedByUser && track.enabled === false)
                   ) {
                     needsAudioRepair = true;
@@ -1882,62 +2102,70 @@ export default function App() {
 
             if (needsAudioRepair) {
               try {
-                const hasUsableLocal = Boolean(
-                  rt.localStream
-                    ?.getAudioTracks()
-                    .some((t) => t.readyState === 'live' && !t.muted)
-                );
-                const readyStream = await ensureReadyAudioStream(
-                  hasUsableLocal ? rt.localStream : null,
-                  !hasUsableLocal
-                );
-                const latestRt = callRuntimeRef.current;
-                if (!latestRt || latestRt.callId !== callId || latestRt.mediaCall !== mediaCall) {
-                  if (readyStream !== rt.localStream) {
-                    readyStream.getTracks().forEach((t) => t.stop());
+                if (rt.localStream && primaryLocalTrack && primaryLocalTrack.readyState === 'live') {
+                  // Track lokal masih live: JANGAN di-stop(); pastikan enabled dan terpasang ke sender/pc
+                  if (!mutedByUser) {
+                    currentLocalLive.forEach((track) => {
+                      track.enabled = true;
+                    });
+                    setAndroidBridgeCallAudioMode(true);
                   }
-                  return;
-                }
+                  syncWindowAudioTracks(currentLocalLive, true);
+                  ensureLocalAudioTracksAttached(mediaCall, rt.localStream, mutedByUser);
+                } else {
+                  const readyStream = await ensureReadyAudioStream(null, true);
+                  const latestRt = callRuntimeRef.current;
+                  if (!latestRt || latestRt.callId !== callId || latestRt.mediaCall !== mediaCall) {
+                    readyStream.getTracks().forEach((t) => t.stop());
+                    return;
+                  }
 
-                const freshTracks = readyStream.getAudioTracks().filter((t) => t.readyState === 'live');
-                freshTracks.forEach((t) => {
-                  t.enabled = !isCallMutedRef.current;
-                });
-
-                if (!latestRt.localStream) {
-                  latestRt.localStream = readyStream;
-                } else if (latestRt.localStream !== readyStream && freshTracks.length > 0) {
-                  const oldAudioTracks = latestRt.localStream.getAudioTracks();
-                  freshTracks.forEach((newTrack) => {
-                    try {
-                      latestRt.localStream?.addTrack(newTrack);
-                    } catch {
-                      // ignore
-                    }
+                  const freshTracks = readyStream
+                    .getAudioTracks()
+                    .filter((t) => t.readyState === 'live');
+                  freshTracks.forEach((t) => {
+                    t.enabled = !isCallMutedRef.current;
                   });
-                  oldAudioTracks.forEach((oldTrack) => {
-                    try {
-                      oldTrack.stop();
-                      latestRt.localStream?.removeTrack(oldTrack);
-                    } catch {
-                      // ignore
-                    }
-                  });
-                }
 
-                if (latestRt.localStream) {
-                  syncWindowAudioTracks(latestRt.localStream.getAudioTracks());
-                  ensureLocalAudioTracksAttached(
-                    mediaCall,
-                    latestRt.localStream,
-                    Boolean(isCallMutedRef.current)
-                  );
-                  const updatedStream = new MediaStream(latestRt.localStream.getTracks());
-                  setActiveCallUI((prev) =>
-                    prev && prev.callId === callId
-                      ? { ...prev, localStream: updatedStream }
-                      : prev
-                  );
+                  if (!latestRt.localStream) {
+                    latestRt.localStream = readyStream;
+                  } else if (freshTracks.length > 0) {
+                    const oldAudioTracks = latestRt.localStream.getAudioTracks();
+                    freshTracks.forEach((newTrack) => {
+                      try {
+                        latestRt.localStream?.addTrack(newTrack);
+                      } catch {
+                        // ignore
+                      }
+                    });
+                    oldAudioTracks.forEach((oldTrack) => {
+                      try {
+                        if (oldTrack.readyState !== 'live') {
+                          latestRt.localStream?.removeTrack(oldTrack);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    });
+                  }
+
+                  if (latestRt.localStream) {
+                    syncWindowAudioTracks(
+                      latestRt.localStream.getAudioTracks().filter((t) => t.readyState === 'live'),
+                      true
+                    );
+                    ensureLocalAudioTracksAttached(
+                      mediaCall,
+                      latestRt.localStream,
+                      Boolean(isCallMutedRef.current)
+                    );
+                    const updatedStream = new MediaStream(latestRt.localStream.getTracks());
+                    setActiveCallUI((prev) =>
+                      prev && prev.callId === callId
+                        ? { ...prev, localStream: updatedStream }
+                        : prev
+                    );
+                  }
                 }
               } catch (err) {
                 console.warn(
@@ -2022,7 +2250,13 @@ export default function App() {
           }
 
           if (rt.localStream && !isCallMutedRef.current) {
+            rt.localStream.getAudioTracks().forEach((track) => {
+              if (track.readyState === 'live') {
+                track.enabled = true;
+              }
+            });
             ensureLocalAudioTracksAttached(mediaCall, rt.localStream, false);
+            setAndroidBridgeCallAudioMode(true);
           }
           schedulePostConnectAudioVerification(callId, mediaCall);
         }
@@ -2057,6 +2291,22 @@ export default function App() {
         mediaCall.on('stream', (remoteStream) => {
           handleRemoteStreamArrived(remoteStream);
         });
+        mediaCall.on('iceStateChanged', (iceState) => {
+          const rt = callRuntimeRef.current;
+          if (!rt || rt.callId !== callId || rt.mediaCall !== mediaCall) return;
+          if (iceState === 'connected' || iceState === 'completed') {
+            if (rt.localStream && !isCallMutedRef.current) {
+              rt.localStream.getAudioTracks().forEach((track) => {
+                if (track.readyState === 'live') {
+                  track.enabled = true;
+                }
+              });
+              ensureLocalAudioTracksAttached(mediaCall, rt.localStream, false);
+              setAndroidBridgeCallAudioMode(true);
+            }
+            schedulePostConnectAudioVerification(callId, mediaCall);
+          }
+        });
       }
 
       // 2. Daftarkan listener RTCPeerConnection (pc.ontrack & iceconnectionstatechange) secara idempoten
@@ -2071,14 +2321,25 @@ export default function App() {
             const rt = callRuntimeRef.current;
             if (!rt || rt.callId !== callId || rt.mediaCall !== mediaCall) {
               pc.removeEventListener('iceconnectionstatechange', syncIceState);
+              pc.removeEventListener('connectionstatechange', syncIceState);
               pc.removeEventListener('track', handleTrackEvent);
               return;
             }
-            const state = pc.iceConnectionState || 'checking';
+            const state = pc.iceConnectionState || pc.connectionState || 'checking';
             setActiveCallUI((prev) => (prev ? { ...prev, iceState: state } : null));
-            if (state === 'connected' || state === 'completed') {
+            if (
+              state === 'connected' ||
+              state === 'completed' ||
+              pc.connectionState === 'connected'
+            ) {
               if (rt.localStream && !isCallMutedRef.current) {
+                rt.localStream.getAudioTracks().forEach((track) => {
+                  if (track.readyState === 'live') {
+                    track.enabled = true;
+                  }
+                });
                 ensureLocalAudioTracksAttached(mediaCall, rt.localStream, false);
+                setAndroidBridgeCallAudioMode(true);
               }
               schedulePostConnectAudioVerification(callId, mediaCall);
               void inspectMediaCallTransport(mediaCall, false).then((mode) => {
@@ -2104,6 +2365,7 @@ export default function App() {
           };
 
           pc.addEventListener('iceconnectionstatechange', syncIceState);
+          pc.addEventListener('connectionstatechange', syncIceState);
           pc.addEventListener('track', handleTrackEvent);
           syncIceState();
         } else {
@@ -2472,7 +2734,6 @@ export default function App() {
             }
 
             pauseKeepAliveForCall();
-            startIncomingRingtone();
             const pending: PendingIncomingCall = {
               callId: packet.callId,
               peerId: cleanId,
@@ -2483,42 +2744,22 @@ export default function App() {
             };
             pendingCallRef.current = pending;
             presentPendingCallModal(pending);
+            isIncomingCallOpenRef.current = true;
+            setIsIncomingCallOpen(true);
             void resolvePeerIdentity(cleanId, packet.fromName, true);
-            notifyAndroidIncomingCallOnce(packet.callId, callerName, isVideo);
             if (pendingAction && Date.now() - pendingAction.timestamp <= 12000 && pendingAction.action === 'answer') {
               pendingAndroidCallActionRef.current = null;
               void handleAcceptCallRef.current(false);
             } else {
-              void prepareIncomingCallReady(packet.callId);
-            }
-            showIncomingWebNotification({
-              title: callerName,
-              body: isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
-              icon: callerAvatar || '/icon-512.png',
-              tag: `wattapps-call-${cleanId}`,
-              isCall: true,
-              data: {
-                action: 'ANSWER_CALL',
-                kind: 'call',
+              void prepareIncomingCallReady(packet.callId, {
+                callId: packet.callId,
                 callerId: cleanId,
                 callerName,
                 callerAvatar,
-                fromId: cleanId,
-                fromName: callerName,
-                callId: packet.callId,
                 callType: packet.callType,
                 isVideo,
-              },
-              onClick: () => {
-                forceShowIncomingCallModal({
-                  callerId: cleanId,
-                  callerName,
-                  callId: packet.callId,
-                  callType: packet.callType,
-                  isVideo,
-                });
-              },
-            });
+              });
+            }
             if (wakeRingtoneTimerRef.current !== null) {
               window.clearTimeout(wakeRingtoneTimerRef.current);
             }
@@ -2572,7 +2813,21 @@ export default function App() {
             !rt.connectedAt &&
             rt.peerId === fromId
           ) {
-            // Penerima baru bangun dari latar belakang / zombie socket: pastikan audio track aktif & kirim ulang MediaConnection segar
+            const existingPc = getMediaCallPeerConnection(rt.mediaCall);
+            const existingIceState = existingPc?.iceConnectionState;
+            const hasActiveOutgoingPc =
+              existingIceState === 'checking' ||
+              existingIceState === 'connected' ||
+              existingIceState === 'completed';
+
+            if (packet.action === 'ringing' && hasActiveOutgoingPc) {
+              if (rt.localStream && !isCallMutedRef.current) {
+                ensureLocalAudioTracksAttached(rt.mediaCall, rt.localStream, false);
+              }
+              break;
+            }
+
+            // Penerima baru bangun dari latar belakang / menunggu MediaConnection: pastikan audio track aktif & kirim ulang MediaConnection segar
             void (async () => {
               let outboundStream = rt.localStream;
               const hasLiveAudio = Boolean(
@@ -2591,10 +2846,31 @@ export default function App() {
                 }
               }
 
-              outboundStream.getAudioTracks().forEach((t) => {
+              const liveAudioTracks = outboundStream
+                .getAudioTracks()
+                .filter((t) => t.readyState === 'live');
+              liveAudioTracks.forEach((t) => {
                 t.enabled = !isCallMutedRef.current;
               });
-              syncWindowAudioTracks(outboundStream.getAudioTracks());
+              syncWindowAudioTracks(liveAudioTracks, true);
+
+              setActiveCallUI((prev) =>
+                prev && prev.callId === rt.callId
+                  ? {
+                      ...prev,
+                      localStream: outboundStream,
+                      isMuted: Boolean(isCallMutedRef.current),
+                    }
+                  : prev
+              );
+
+              if (peerManagerRef.current && !peerManagerRef.current.isSignalingReady()) {
+                const openOk = await peerManagerRef.current.ensurePeerOpen(4000);
+                if (!openOk) return;
+              }
+              if (!callRuntimeRef.current || callRuntimeRef.current.callId !== rt.callId) {
+                return;
+              }
 
               const freshCall = peerManagerRef.current?.startMediaCall(
                 fromId,
@@ -2628,7 +2904,7 @@ export default function App() {
       upsertContact,
       finalizeCall,
       presentPendingCallModal,
-      forceShowIncomingCallModal,
+      prepareIncomingCallReady,
       bindOutgoingMediaCall,
       showToast,
       markMessageConfirmedBlueTick,
@@ -2653,19 +2929,53 @@ export default function App() {
         callerAvatar?: string;
       };
 
-      // If already in a call, reply busy
-      if (callRuntimeRef.current) {
-        peerManagerRef.current?.sendPacket(cleanId, {
-          kind: 'CALL_SIGNAL',
-          action: 'busy',
-          callId: generateUid('call'),
-          callType: 'audio',
-          fromId: me.id,
-          fromName: me.name,
-          fromAvatar: me.avatar,
-        });
-        mediaCall.close();
-        return;
+      // Tangani bentrok MediaConnection masuk saat panggilan sudah ada tanpa memutus panggilan yang sama secara keliru
+      const existingRuntime = callRuntimeRef.current;
+      if (existingRuntime) {
+        const isSamePeer = existingRuntime.peerId === cleanId;
+        if (!isSamePeer) {
+          peerManagerRef.current?.sendPacket(cleanId, {
+            kind: 'CALL_SIGNAL',
+            action: 'busy',
+            callId: generateUid('call'),
+            callType: 'audio',
+            fromId: me.id,
+            fromName: me.name,
+            fromAvatar: me.avatar,
+          });
+          mediaCall.close();
+          return;
+        }
+        if (existingRuntime.connectedAt || existingRuntime.direction === 'outgoing') {
+          try {
+            mediaCall.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        // Panggilan masuk belum dijawab dari penelepon yang sama: ganti mediaCall lama dengan yang terbaru tanpa mengirim 'busy'
+        const staleCall = existingRuntime.mediaCall;
+        if (staleCall && staleCall !== mediaCall) {
+          existingRuntime.mediaCall = mediaCall;
+          try {
+            staleCall.close();
+          } catch {
+            // ignore
+          }
+          bindMediaCallDiagnostics(existingRuntime.callId, mediaCall);
+          setPersistentIncomingCall({
+            call: mediaCall,
+            callId: existingRuntime.callId,
+            callerId: cleanId,
+            callerName: existingRuntime.peerName,
+            callerAvatar: existingRuntime.peerAvatar,
+            isVideo: existingRuntime.callType === 'video',
+            timestamp: existingRuntime.startedAt,
+          });
+          void prepareIncomingCallReady(existingRuntime.callId);
+          return;
+        }
       }
 
       if (wakeRingtoneTimerRef.current !== null) {
@@ -2889,12 +3199,13 @@ export default function App() {
         isCameraOff: !isVideo,
         isSpeakerOn: true,
         iceState: getMediaCallPeerConnection(mediaCall)?.iceConnectionState || 'new',
-        localStream: null,
+        localStream: prewarmedCallStreamRef.current,
         remoteStream: remoteStreamRef.current,
       });
+      isIncomingCallOpenRef.current = true;
+      setIsIncomingCallOpen(true);
       setIncomingCallModalForceTick((n) => n + 1);
 
-      startIncomingRingtone();
       if (unansweredCallTimerRef.current !== null) {
         window.clearTimeout(unansweredCallTimerRef.current);
       }
@@ -2909,7 +3220,6 @@ export default function App() {
         }
       }, 30000);
 
-      notifyAndroidIncomingCallOnce(callId, callerName, isVideo);
       if (
         pendingAndroidAction &&
         Date.now() - pendingAndroidAction.timestamp <= 12000 &&
@@ -2918,36 +3228,15 @@ export default function App() {
         pendingAndroidCallActionRef.current = null;
         void handleAcceptCallRef.current(false);
       } else {
-        void prepareIncomingCallReady(callId);
-      }
-      showIncomingWebNotification({
-        title: callerName,
-        body: isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
-        icon: callerAvatar || '/icon-512.png',
-        tag: `wattapps-call-${cleanId}`,
-        isCall: true,
-        data: {
-          action: 'ANSWER_CALL',
-          kind: 'call',
+        void prepareIncomingCallReady(callId, {
+          callId,
           callerId: cleanId,
           callerName,
           callerAvatar,
-          fromId: cleanId,
-          fromName: callerName,
-          callId,
           callType,
           isVideo,
-        },
-        onClick: () => {
-          forceShowIncomingCallModal({
-            callerId: cleanId,
-            callerName,
-            callId,
-            callType,
-            isVideo,
-          });
-        },
-      });
+        });
+      }
 
       mediaCall.on('close', () => {
         if (
@@ -2975,7 +3264,8 @@ export default function App() {
       attachRemoteCallAudioStream,
       bindMediaCallDiagnostics,
       finalizeCall,
-      forceShowIncomingCallModal,
+      prepareIncomingCallReady,
+      schedulePostConnectAudioVerification,
       setPersistentIncomingCall,
     ]
   );
@@ -3696,7 +3986,6 @@ export default function App() {
           }
 
           pauseKeepAliveForCall();
-          startIncomingRingtone();
           const pending: PendingIncomingCall = {
             callId,
             peerId: cleanId,
@@ -3707,36 +3996,9 @@ export default function App() {
           };
           pendingCallRef.current = pending;
           presentPendingCallModal(pending);
+          isIncomingCallOpenRef.current = true;
+          setIsIncomingCallOpen(true);
           void resolvePeerIdentity(cleanId, signal.fromName, true);
-          notifyAndroidIncomingCallOnce(callId, callerName, isVideo);
-          showIncomingWebNotification({
-            title: callerName,
-            body: isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
-            icon: callerAvatar || '/icon-512.png',
-            tag: `wattapps-call-${cleanId}`,
-            isCall: true,
-            data: {
-              action: 'ANSWER_CALL',
-              kind: 'call',
-              callerId: cleanId,
-              callerName,
-              callerAvatar,
-              fromId: cleanId,
-              fromName: callerName,
-              callId,
-              callType: pending.callType,
-              isVideo,
-            },
-            onClick: () => {
-              forceShowIncomingCallModal({
-                callerId: cleanId,
-                callerName,
-                callId,
-                callType: pending.callType,
-                isVideo,
-              });
-            },
-          });
           if (wakeRingtoneTimerRef.current !== null) {
             window.clearTimeout(wakeRingtoneTimerRef.current);
           }
@@ -3751,7 +4013,14 @@ export default function App() {
             pendingAndroidCallActionRef.current = null;
             void handleAcceptCallRef.current(false);
           } else {
-            void prepareIncomingCallReady(callId);
+            void prepareIncomingCallReady(callId, {
+              callId,
+              callerId: cleanId,
+              callerName,
+              callerAvatar,
+              callType: pending.callType,
+              isVideo,
+            });
           }
         }
         if (signal.fromId) {
@@ -4515,7 +4784,6 @@ export default function App() {
       const callId = `android-incoming-${Date.now()}`;
 
       pauseKeepAliveForCall();
-      startIncomingRingtone();
 
       const pending: PendingIncomingCall = {
         callId,
@@ -4527,6 +4795,7 @@ export default function App() {
       };
       pendingCallRef.current = pending;
       presentPendingCallModal(pending);
+      isIncomingCallOpenRef.current = true;
       setIsIncomingCallOpen(true);
 
       if (wakeRingtoneTimerRef.current !== null) {
@@ -4539,7 +4808,14 @@ export default function App() {
         }
       }, 30000);
 
-      void prepareIncomingCallReady(callId);
+      void prepareIncomingCallReady(callId, {
+        callId,
+        callerId: resolvedCallerId,
+        callerName: resolvedCallerName,
+        callerAvatar: resolvedCallerAvatar,
+        callType,
+        isVideo,
+      });
     };
 
     const onAndroidAnswerCall = () => {
@@ -5151,27 +5427,90 @@ export default function App() {
     }
 
     const manager = peerManagerRef.current;
-    if (!manager || peerState !== 'online') {
-      showToast('Menunggu koneksi PeerJS online sebelum menelepon.');
+    if (!manager) {
+      showToast('Menunggu koneksi PeerJS siap sebelum menelepon.');
       return;
     }
 
-    // 1. Tepat di baris pertama klik tombol Panggil (User Gesture Android WebView):
-    // Hentikan semua dering, reset audio panggilan sebelumnya, buka & resume AudioContext panggilan,
-    // aktifkan mode audio panggilan native Android, buka kunci <audio id="remoteAudio">, lalu tangkap mikrofon
+    // 1. Pastikan instance PeerJS / signaling berstatus open & connected sebelum mengambil stream / peer.call()
+    if (!manager.isSignalingReady()) {
+      showToast('Menyambungkan ulang signaling PeerJS...');
+      const signalingOk = await manager.ensurePeerOpen(6000);
+      if (!signalingOk) {
+        showToast('Signaling PeerJS belum terhubung. Coba lagi sebentar.');
+        return;
+      }
+    }
+
+    // 1. Ambil stream mikrofon baru langsung di awal fungsi menelepon keluar
+    // (sebelum membuat Peer connection / RTCPeerConnection / mengirim sinyal panggilan / mengubah mode audio Android)
     stopAllCallRingtones();
     pauseKeepAliveForCall();
     attachRemoteCallAudioStream(null);
-    resumeWebAudioContext();
-    ensureCallAudioContext(true);
-    setAndroidBridgeCallAudioMode(true);
     isSpeakerOnRef.current = true;
     isCallMutedRef.current = false;
-    unlockRemoteAudioElement();
+
+    const prewarmed = prewarmedCallStreamRef.current;
+    prewarmedCallStreamRef.current = null;
+    if (prewarmed) {
+      prewarmed.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
+        }
+      });
+    }
 
     let localStream: MediaStream;
     try {
-      localStream = await getCallLocalStream(callType);
+      if (callType === 'video') {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: { facingMode: 'user' },
+          });
+        } catch {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: false,
+          });
+        }
+      } else {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: false,
+          });
+        } catch {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false,
+          });
+        }
+      }
+
+      const audioTracks = localStream.getAudioTracks();
+      audioTracks.forEach((track) => {
+        track.enabled = true;
+      });
+      const liveAudioTracks = audioTracks.filter((track) => track.readyState === 'live');
+      if (liveAudioTracks.length === 0) {
+        throw new Error('Track audio mikrofon tidak aktif.');
+      }
+      syncWindowAudioTracks(liveAudioTracks, true);
     } catch {
       closeCallAudioContext();
       setAndroidBridgeCallAudioMode(false);
@@ -5184,13 +5523,40 @@ export default function App() {
       return;
     }
 
+    // 2. Setelah stream mikrofon baru dipastikan live & enabled, pastikan elemen <audio id="remoteAudio"> siap (muted=false, volume=1),
+    // aktifkan AudioContext & mode audio komunikasi Android
+    const remoteAudioEl =
+      remoteCallAudioRef.current ||
+      (document.getElementById('remoteAudio') as HTMLAudioElement | null);
+    if (remoteAudioEl) {
+      remoteAudioEl.muted = false;
+      remoteAudioEl.volume = 1.0;
+    }
+    unlockRemoteAudioElement();
+    resumeWebAudioContext();
+    ensureCallAudioContext(true);
+    setAndroidBridgeCallAudioMode(true);
+
+    // Pastikan kembali signaling PeerJS masih open/connected sebelum mengirim sinyal & memanggil peer.call(targetId, stream)
+    if (!manager.isSignalingReady()) {
+      const stillOpen = await manager.ensurePeerOpen(5000);
+      if (!stillOpen) {
+        localStream.getTracks().forEach((t) => t.stop());
+        closeCallAudioContext();
+        setAndroidBridgeCallAudioMode(false);
+        resumeKeepAliveAfterCall();
+        showToast('Koneksi signaling PeerJS terputus sebelum memanggil.');
+        return;
+      }
+    }
+
     const callId = generateUid('call');
     const contact = contacts.find((c) => normalizePeerId(c.id) === peerId);
     const peerName = getTrustedPeerName(peerId, contact?.name);
     const peerAvatar = contact?.avatar || '';
     void resolvePeerIdentity(peerId, contact?.name, true);
 
-    // 2. Setelah mikrofon siap, kirim sinyal FCM, ntfy wake, CALL_REQUEST, lalu buka MediaConnection (iceTransportPolicy: 'all')
+    // 3. Kirim sinyal FCM, ntfy wake, CALL_REQUEST, lalu buka MediaConnection dengan stream mikrofon baru tersebut
     void sendFcmPushToUser({
       targetUserId: peerId,
       type: 'call',
@@ -5259,6 +5625,9 @@ export default function App() {
       return;
     }
 
+    // Pastikan RTCPeerConnection sender sudah mengarah ke track audio aktif sebelum/saat offer selesai
+    ensureLocalAudioTracksAttached(mediaCall, localStream, false);
+
     callRuntimeRef.current = {
       callId,
       peerId,
@@ -5289,7 +5658,7 @@ export default function App() {
       isCameraOff: callType !== 'video',
       isSpeakerOn: true,
       connectionMode: 'connecting',
-      iceState: 'checking',
+      iceState: getMediaCallPeerConnection(mediaCall)?.iceConnectionState || 'checking',
       localStream,
       remoteStream: null,
     });
@@ -5321,7 +5690,12 @@ export default function App() {
 
   // Accept Incoming Call (termasuk pendingCall / incomingCallRef / persisted storage yang stabil terhadap re-render React)
   const handleAcceptCall = async (isAutoAccept = false) => {
-    // BARIS PERTAMA: hentikan suara dering web secara sinkron; bridge answerCallAudioReady/dismissIncomingCall dipanggil tepat setelah mikrofon aktif siap
+    // BARIS PERTAMA: hentikan suara dering web & loop kesiapan dering secara sinkron
+    if (ringReadinessTimerRef.current !== null) {
+      window.clearTimeout(ringReadinessTimerRef.current);
+      ringReadinessTimerRef.current = null;
+    }
+    incomingCallRingMetaRef.current = null;
     stopAllCallRingtones();
     isCallMutedRef.current = false;
     try {
@@ -5348,28 +5722,51 @@ export default function App() {
         initialPending?.callType ||
         'audio';
 
-      // 1. Tunggu mikrofon siap & pastikan track audio berstatus live + enabled sebelum answer/offer atau menandai audio siap
-      let localStream: MediaStream;
-      try {
-        localStream = await getCallLocalStream(targetCallType);
-      } catch (mediaErr) {
-        console.error('[WattappsAU Call] Gagal mengakses mikrofon/kamera saat Angkat:', mediaErr);
-        if (isAutoAccept) {
-          showToast('Ketuk tombol hijau Angkat untuk menghubungkan audio/video.');
-        } else {
-          showToast('Gagal mengakses mikrofon. Periksa izin aplikasi.');
-          clearAndroidIncomingCallNotice();
-          handleRejectCall();
-        }
-        return;
+      // Pastikan signaling PeerJS open/connected sebelum menjawab MediaConnection
+      if (peerManagerRef.current && !peerManagerRef.current.isSignalingReady()) {
+        await peerManagerRef.current.ensurePeerOpen(4000);
       }
 
-      localStream.getAudioTracks().forEach((track) => {
+      // 1. Gunakan stream mikrofon aktif yang sudah siap dari fase berdering bila masih live, atau ambil stream baru
+      const existingWarmStream = initialRt?.localStream || prewarmedCallStreamRef.current;
+      const hasWarmLiveAudio = Boolean(
+        existingWarmStream &&
+          existingWarmStream.getAudioTracks().some((t) => t.readyState === 'live')
+      );
+      const hasWarmVideo = Boolean(
+        existingWarmStream &&
+          existingWarmStream.getVideoTracks().some((t) => t.readyState === 'live')
+      );
+
+      let localStream: MediaStream;
+      if (hasWarmLiveAudio && existingWarmStream && (targetCallType !== 'video' || hasWarmVideo)) {
+        prewarmedCallStreamRef.current = null;
+        localStream = existingWarmStream;
+      } else {
+        try {
+          localStream = await getCallLocalStream(targetCallType);
+        } catch (mediaErr) {
+          console.error('[WattappsAU Call] Gagal mengakses mikrofon/kamera saat Angkat:', mediaErr);
+          if (isAutoAccept) {
+            showToast('Ketuk tombol hijau Angkat untuk menghubungkan audio/video.');
+          } else {
+            showToast('Gagal mengakses mikrofon. Periksa izin aplikasi.');
+            clearAndroidIncomingCallNotice();
+            handleRejectCall();
+          }
+          return;
+        }
+      }
+
+      const liveLocalAudioTracks = localStream
+        .getAudioTracks()
+        .filter((track) => track.readyState === 'live');
+      liveLocalAudioTracks.forEach((track) => {
         track.enabled = true;
       });
-      syncWindowAudioTracks(localStream.getAudioTracks());
+      syncWindowAudioTracks(liveLocalAudioTracks, true);
 
-      // Mikrofon aktif sudah siap: baru matikan dering/getar native Android & tutup notifikasi panggilan masuk
+      // Mikrofon aktif sudah siap: matikan dering/getar native Android & tutup notifikasi panggilan masuk
       notifyAndroidBridgeAnswerCallAudioReady();
       clearAndroidIncomingCallNotice();
 
@@ -5623,7 +6020,12 @@ export default function App() {
     callId?: string;
     callType?: CallType;
   }) => {
-    // BARIS PERTAMA: matikan total seluruh suara dering secara sinkron seketika tombol Tolak ditekan
+    // BARIS PERTAMA: matikan total seluruh suara dering & loop kesiapan dering secara sinkron seketika tombol Tolak ditekan
+    if (ringReadinessTimerRef.current !== null) {
+      window.clearTimeout(ringReadinessTimerRef.current);
+      ringReadinessTimerRef.current = null;
+    }
+    incomingCallRingMetaRef.current = null;
     stopAllCallRingtones();
     clearAndroidIncomingCallNotice();
     dismissIncomingCallNotification();
