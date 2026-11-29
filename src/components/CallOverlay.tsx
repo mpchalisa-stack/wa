@@ -18,6 +18,7 @@ import { formatDuration, formatSixDigitId } from '../lib/media';
 import { stopAllRingtones } from '../lib/audio';
 import {
   dismissAndroidBridgeIncomingCall,
+  notifyAndroidBridgeAnswerCallAudioReady,
 } from '../lib/fcmPush';
 import { activateActiveMediaSession, releaseActiveMediaSession } from '../lib/standby';
 import { Avatar } from './Avatar';
@@ -247,9 +248,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const showRemoteVideo = isVideo && call.phase === 'connected' && Boolean(call.remoteStream);
   const hasContactPhoto = Boolean(call.peerAvatar && !avatarImgFailed);
 
-  // Hentikan suara dering web & animasi getar seketika saat Angkat ditekan; bridge answerCallAudioReady/dismissIncomingCall dipanggil tepat setelah mikrofon aktif siap
+  // Hentikan suara dering web & native seketika saat TERIMA ditekan
   const handleAcceptClick = () => {
     stopAllRingtones();
+    dismissAndroidBridgeIncomingCall();
+    notifyAndroidBridgeAnswerCallAudioReady();
     setShakeStopped(true);
     setMinimizedBanner(false);
     onAccept();
@@ -273,7 +276,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const overlayContent =
     call.phase === 'incoming' && minimizedBanner ? (
       <div
-        className="fixed left-3 right-3 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[9990] select-none"
+        className="fixed left-3 right-3 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-md z-[99990] select-none"
         style={{ top: 'max(16px, env(safe-area-inset-top, 0px))' }}
       >
         <div
@@ -352,7 +355,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               onClick={handleRejectClick}
               className="w-10 h-10 rounded-full bg-red-600 hover:bg-red-500 text-white shadow-lg flex items-center justify-center active:scale-95 transition-transform cursor-pointer pointer-events-auto touch-manipulation"
               aria-label="Tolak panggilan"
-              title="Tolak"
+              title="TOLAK"
             >
               <PhoneOff className="w-4 h-4" />
             </button>
@@ -362,8 +365,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               className={`w-10 h-10 rounded-full bg-[#00a884] hover:bg-[#00c298] text-white shadow-lg flex items-center justify-center active:scale-95 transition-transform cursor-pointer pointer-events-auto touch-manipulation ${
                 isIncomingRinging ? 'animate-bounce' : ''
               }`}
-              aria-label="Angkat panggilan"
-              title="Angkat"
+              aria-label="Terima panggilan"
+              title="TERIMA"
             >
               {isVideo ? <Video className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
             </button>
@@ -373,7 +376,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     ) : (
     <div
       data-wattapps-call-screen={call.phase}
-      className="fixed inset-0 z-[9999] bg-[#0b141a] text-white flex flex-col justify-between overflow-hidden select-none"
+      className="fixed inset-0 z-[99999] bg-[#0b141a] text-white flex flex-col justify-between overflow-hidden select-none"
     >
       {/* Background / Remote Full-Screen Video */}
       {showRemoteVideo ? (
@@ -648,7 +651,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               >
                 <PhoneOff className="w-7 h-7" />
               </button>
-              <span className="text-sm font-medium text-slate-200">Tolak</span>
+              <span className="text-sm font-bold tracking-wide text-slate-100">TOLAK</span>
             </div>
 
             <div className="flex flex-col items-center gap-2.5">
@@ -658,11 +661,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 className={`w-16 h-16 rounded-full bg-[#00a884] hover:bg-[#00c298] text-white shadow-lg shadow-[#00a884]/40 flex items-center justify-center active:scale-95 transition-transform cursor-pointer pointer-events-auto touch-manipulation ${
                   isIncomingRinging ? 'animate-bounce' : ''
                 }`}
-                aria-label="Angkat panggilan"
+                aria-label="Terima panggilan"
               >
                 {isVideo ? <Video className="w-7 h-7" /> : <Phone className="w-7 h-7" />}
               </button>
-              <span className="text-sm font-semibold text-emerald-300">Angkat</span>
+              <span className="text-sm font-bold tracking-wide text-emerald-300">TERIMA</span>
             </div>
           </div>
         ) : (
@@ -758,12 +761,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 type="button"
                 onClick={handleEndClick}
                 className="w-14 h-12 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform cursor-pointer"
-                aria-label="Akhiri Panggilan"
-                title="Akhiri Panggilan"
+                aria-label="Tutup Panggilan"
+                title="Tutup Panggilan"
               >
                 <PhoneOff className="w-5 h-5" />
               </button>
-              <span className="text-[11px] font-medium text-rose-300">Akhiri</span>
+              <span className="text-[11px] font-semibold text-rose-300">TUTUP</span>
             </div>
             </div>
           </div>
