@@ -285,6 +285,8 @@ export type PeerPacket =
         | 'accept'
         | 'reject'
         | 'end'
+        | 'call-ended'
+        | 'hangup'
         | 'busy'
         | 'relay_fallback';
       callId: string;

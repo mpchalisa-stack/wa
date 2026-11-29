@@ -1,4 +1,5 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
+import type { MediaConnection } from 'peerjs';
 import {
   doc,
   getDoc,
@@ -29,6 +30,9 @@ declare global {
     AndroidBridge?: AndroidBridgeInterface;
     __wattappsAudioTracks?: MediaStreamTrack[];
     __wattappsOutgoingStream?: MediaStream | null;
+    __wattappsPendingCall?: { callId: string; callerId: string; callerName: string; callerAvatar: string; isVideo: boolean; call: MediaConnection | null; timestamp: number } | null;
+    __wattappsPendingCandidates?: unknown[];
+    __wattappsActiveCallId?: string | null;
   }
 }
 
