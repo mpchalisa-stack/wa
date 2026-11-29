@@ -190,7 +190,7 @@ jobs:
                       NotificationChannel ch = new NotificationChannel(
                           channelId,
                           isCall ? "Panggilan Masuk WattappsAU" : "Pesan Masuk WattappsAU",
-                          isCall ? NotificationManager.IMPORTANCE_DEFAULT : NotificationManager.IMPORTANCE_HIGH
+                          NotificationManager.IMPORTANCE_HIGH
                       );
                       ch.enableVibration(!isCall);
                       ch.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
@@ -228,7 +228,7 @@ jobs:
                       .setSmallIcon(isCall ? android.R.drawable.sym_call_incoming : android.R.drawable.stat_notify_chat)
                       .setContentTitle(title)
                       .setContentText(isCall ? "Menyiapkan koneksi peer-to-peer..." : body)
-                      .setPriority(isCall ? NotificationCompat.PRIORITY_DEFAULT : NotificationCompat.PRIORITY_HIGH)
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
                       .setCategory(isCall ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_MESSAGE)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setSound(isCall ? null : android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION))
@@ -394,8 +394,10 @@ jobs:
               private static int msgNotifCounter = 300;
               private Ringtone currentRingtone;
               private boolean isCallRinging = false;
-              private final Handler ringHandler = new Handler(Looper.getMainLooper());
-              private Runnable ringRunnable;
+              private String pendingCallerName = "Panggilan Masuk";
+              private String pendingCallType = "voice";
+              private final Handler callNotifHandler = new Handler(Looper.getMainLooper());
+              private Runnable pendingCallNotifRunnable;
 
               @Override
               public void onCreate(Bundle savedInstanceState) {
@@ -536,10 +538,7 @@ jobs:
 
               private void stopRingtoneAndVibration() {
                   isCallRinging = false;
-                  if (ringRunnable != null) {
-                      ringHandler.removeCallbacks(ringRunnable);
-                      ringRunnable = null;
-                  }
+                  cancelScheduledCallNotification();
                   try {
                       if (currentRingtone != null) {
                           if (currentRingtone.isPlaying()) currentRingtone.stop();
@@ -550,6 +549,26 @@ jobs:
                   } catch (Exception e) {
                       e.printStackTrace();
                   }
+              }
+
+              private void cancelScheduledCallNotification() {
+                  if (pendingCallNotifRunnable != null) {
+                      callNotifHandler.removeCallbacks(pendingCallNotifRunnable);
+                      pendingCallNotifRunnable = null;
+                  }
+              }
+
+              private void scheduleCallNotificationAfter3Seconds(final String callerName, final String callType) {
+                  pendingCallerName = (callerName != null && !callerName.isEmpty()) ? callerName : "Panggilan Masuk";
+                  pendingCallType = (callType != null && !callType.isEmpty()) ? callType : "voice";
+                  cancelScheduledCallNotification();
+                  isCallRinging = true;
+                  pendingCallNotifRunnable = () -> {
+                      if (!isCallRinging) return;
+                      displayIncomingCallNotification(pendingCallerName, pendingCallType);
+                      startRingtoneAndVibration();
+                  };
+                  callNotifHandler.postDelayed(pendingCallNotifRunnable, 3000L);
               }
 
               private void switchToCommunicationAudio() {
@@ -594,14 +613,15 @@ jobs:
                   if ("ACTION_PREPARE_PEER_CALL".equals(action) || "ACTION_INCOMING_CALL".equals(action)) {
                       enableLockScreenDisplay();
                       wakeScreenBriefly(20000);
-                      isCallRinging = true;
                       String caller = intent.getStringExtra("caller_name");
                       String type = intent.getStringExtra("call_type");
+                      pendingCallerName = (caller != null && !caller.isEmpty()) ? caller : "Panggilan Masuk";
+                      pendingCallType = (type != null && !type.isEmpty()) ? type : "voice";
                       if (bridge != null && bridge.getWebView() != null) {
                           bridge.getWebView().onResume();
                           bridge.getWebView().resumeTimers();
-                          String safeCaller = caller != null ? caller.replace("\\", "\\\\").replace("'", "\\'") : "Panggilan Masuk";
-                          String safeType = type != null ? type.replace("\\", "\\\\").replace("'", "\\'") : "voice";
+                          String safeCaller = pendingCallerName.replace("\\", "\\\\").replace("'", "\\'");
+                          String safeType = pendingCallType.replace("\\", "\\\\").replace("'", "\\'");
                           bridge.getWebView().post(() ->
                               bridge.getWebView().evaluateJavascript(
                                   "window.dispatchEvent(new CustomEvent('android-prepare-peer-call', { detail: { caller: '" + safeCaller + "', type: '" + safeType + "' } }));",
@@ -609,6 +629,7 @@ jobs:
                               )
                           );
                       }
+                      scheduleCallNotificationAfter3Seconds(pendingCallerName, pendingCallType);
                       return;
                   }
                   if (action == null) return;
@@ -825,17 +846,12 @@ jobs:
 
                   @JavascriptInterface
                   public void showIncomingCall(String callerName, String callType) {
-                      runOnUiThread(() -> displayIncomingCallNotification(callerName, callType));
+                      runOnUiThread(() -> scheduleCallNotificationAfter3Seconds(callerName, callType));
                   }
 
                   @JavascriptInterface
                   public void notifyAppReadyForCall() {
-                      runOnUiThread(() -> {
-                          isCallRinging = true;
-                          if (currentRingtone == null || !currentRingtone.isPlaying()) {
-                              startRingtoneAndVibration();
-                          }
-                      });
+                      runOnUiThread(() -> scheduleCallNotificationAfter3Seconds(pendingCallerName, pendingCallType));
                   }
 
                   @JavascriptInterface
@@ -867,7 +883,6 @@ jobs:
                   wakeScreenBriefly(20000);
                   enableLockScreenDisplay();
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  isCallRinging = true;
 
                   if (bridge != null && bridge.getWebView() != null) {
                       bridge.getWebView().onResume();
@@ -876,11 +891,20 @@ jobs:
                       String safeType = callType != null ? callType.replace("\\", "\\\\").replace("'", "\\'") : "voice";
                       bridge.getWebView().post(() ->
                           bridge.getWebView().evaluateJavascript(
-                              "window.dispatchEvent(new CustomEvent('android-prepare-peer-call', { detail: { caller: '" + safeCaller + "', type: '" + safeType + "' } }));",
+                              "window.dispatchEvent(new CustomEvent('android-incoming-call', { detail: { caller: '" + safeCaller + "', type: '" + safeType + "' } }));",
                               null
                           )
                       );
                   }
+
+                  Intent fullScreenIntent = new Intent(this, MainActivity.class);
+                  fullScreenIntent.setAction("ACTION_INCOMING_CALL");
+                  fullScreenIntent.putExtra("caller_name", callerName);
+                  fullScreenIntent.putExtra("call_type", callType);
+                  fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent fullScreenPending = PendingIntent.getActivity(
+                      this, 0, fullScreenIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                  );
 
                   Intent answerIntent = new Intent(this, MainActivity.class);
                   answerIntent.setAction("ACTION_ANSWER_CALL");
@@ -897,24 +921,28 @@ jobs:
                   );
 
                   String title = (callerName != null && !callerName.isEmpty()) ? callerName : "Panggilan Masuk";
-                  String text = "Menyiapkan koneksi peer-to-peer • WattappsAU";
+                  String text = "video".equalsIgnoreCase(callType) ? "Panggilan Video Masuk • WattappsAU" : "Panggilan Suara Masuk • WattappsAU";
 
                   NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CALL_CHANNEL_ID)
                       .setSmallIcon(android.R.drawable.sym_call_incoming)
                       .setContentTitle(title)
                       .setContentText(text)
-                      .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
                       .setCategory(NotificationCompat.CATEGORY_CALL)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                      .setSound(null)
                       .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
                       .setAutoCancel(true)
                       .setOngoing(true)
+                      .setFullScreenIntent(fullScreenPending, true)
                       .addAction(android.R.drawable.ic_menu_call, "ANGKAT", answerPending)
                       .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TUTUP", declinePending);
 
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.notify(CALL_NOTIF_ID, builder.build());
+
+                  try {
+                      startActivity(fullScreenIntent);
+                  } catch (Exception ignored) {}
               }
 
               private void displayIncomingMessageNotification(String senderName, String messageText) {
@@ -969,11 +997,11 @@ jobs:
                       NotificationChannel callChannel = new NotificationChannel(
                           CALL_CHANNEL_ID,
                           "Panggilan Masuk WattappsAU",
-                          NotificationManager.IMPORTANCE_DEFAULT
+                          NotificationManager.IMPORTANCE_HIGH
                       );
-                      callChannel.setDescription("Status kesiapan koneksi peer-to-peer panggilan masuk");
+                      callChannel.setDescription("Notifikasi panggilan masuk setelah koneksi peer-to-peer siap");
                       callChannel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
-                      callChannel.enableVibration(false);
+                      callChannel.enableVibration(true);
                       callChannel.setSound(null, null);
                       manager.createNotificationChannel(callChannel);
 
