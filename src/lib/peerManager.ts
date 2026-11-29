@@ -103,34 +103,10 @@ export function getMediaCallPeerConnection(mediaCall: MediaConnection | null | u
   return internal.peerConnection || internal._pc || null;
 }
 
-export function isPeerConnectionReadyState(
-  pc: RTCPeerConnection | null | undefined
-): boolean {
-  if (!pc) return false;
-  const connState = pc.connectionState;
-  if (connState === 'failed' || connState === 'closed') {
-    return false;
-  }
-  const iceState = pc.iceConnectionState;
-  return (
-    iceState === 'new' ||
-    iceState === 'checking' ||
-    iceState === 'connected' ||
-    iceState === 'completed'
-  );
-}
-
-export function syncWindowAudioTracks(
-  tracks: MediaStreamTrack[],
-  replace = false,
-  outgoingStream?: MediaStream | null
-): void {
+export function syncWindowAudioTracks(tracks: MediaStreamTrack[], replace = false): void {
   if (typeof window === 'undefined') return;
   try {
-    const win = window as Window & {
-      __wattappsAudioTracks?: MediaStreamTrack[];
-      __wattappsOutgoingStream?: MediaStream | null;
-    };
+    const win = window as Window & { __wattappsAudioTracks?: MediaStreamTrack[] };
     const existing =
       !replace && Array.isArray(win.__wattappsAudioTracks) ? win.__wattappsAudioTracks : [];
     const mergedMap = new Map<string, MediaStreamTrack>();
@@ -144,15 +120,7 @@ export function syncWindowAudioTracks(
         mergedMap.set(t.id, t);
       }
     }
-    const nextTracks = Array.from(mergedMap.values());
-    win.__wattappsAudioTracks = nextTracks;
-    if (outgoingStream !== undefined) {
-      win.__wattappsOutgoingStream = outgoingStream;
-    } else if (nextTracks.length > 0 && !win.__wattappsOutgoingStream) {
-      win.__wattappsOutgoingStream = new MediaStream(nextTracks);
-    } else if (replace && nextTracks.length === 0) {
-      win.__wattappsOutgoingStream = null;
-    }
+    win.__wattappsAudioTracks = Array.from(mergedMap.values());
   } catch {
     // ignore
   }
@@ -172,7 +140,7 @@ export async function ensureReadyAudioStream(
       existingLive.forEach((track) => {
         track.enabled = true;
       });
-      syncWindowAudioTracks(existingLive, true, existingStream);
+      syncWindowAudioTracks(existingLive, true);
       return existingStream;
     }
   } else if (existingStream) {
@@ -212,7 +180,7 @@ export async function ensureReadyAudioStream(
     throw new Error('Mikrofon tidak menyediakan track audio aktif.');
   }
 
-  syncWindowAudioTracks(liveAudioTracks, true, stream);
+  syncWindowAudioTracks(liveAudioTracks, true);
   return stream;
 }
 
@@ -231,7 +199,7 @@ export function ensureLocalAudioTracksAttached(
     });
   }
   const liveAudioTracks = audioTracks.filter((t) => t.readyState === 'live');
-  syncWindowAudioTracks(liveAudioTracks, true, localStream);
+  syncWindowAudioTracks(liveAudioTracks, true);
 
   const pc = getMediaCallPeerConnection(mediaCall);
   if (!pc) return;
@@ -1219,24 +1187,6 @@ export class WA6PeerManager {
         this.peer.open &&
         !this.peer.disconnected
     );
-  }
-
-  public getPeerConnection(rawTargetId: string): RTCPeerConnection | null {
-    const targetSixDigitId = normalizePeerId(rawTargetId);
-    if (!targetSixDigitId) return null;
-    const conn = this.connections.get(targetSixDigitId);
-    const pc = getPeerConnection(conn) || null;
-    return isPeerConnectionReadyState(pc) ? pc : null;
-  }
-
-  public getAnyReadyPeerConnection(): RTCPeerConnection | null {
-    for (const conn of this.connections.values()) {
-      const pc = getPeerConnection(conn) || null;
-      if (isPeerConnectionReadyState(pc)) {
-        return pc;
-      }
-    }
-    return null;
   }
 
   public async ensurePeerOpen(timeoutMs = 5000): Promise<boolean> {
@@ -2278,7 +2228,7 @@ export class WA6PeerManager {
       console.error('[WattappsAU WebRTC] startMediaCall dibatalkan: localStream tidak memiliki track audio live.');
       return null;
     }
-    syncWindowAudioTracks(liveAudioTracks, true, stream);
+    syncWindowAudioTracks(liveAudioTracks, true);
 
     try {
       this.applyPeerIcePolicy(false);
@@ -2313,7 +2263,7 @@ export class WA6PeerManager {
       console.error('[WattappsAU WebRTC] answerMediaCall dibatalkan: localStream tidak memiliki track audio live.');
       return;
     }
-    syncWindowAudioTracks(liveAudioTracks, true, stream);
+    syncWindowAudioTracks(liveAudioTracks, true);
 
     try {
       this.applyPeerIcePolicy(false);
