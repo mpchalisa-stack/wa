@@ -126,6 +126,16 @@ export function syncWindowAudioTracks(tracks: MediaStreamTrack[], replace = fals
   }
 }
 
+export function syncWindowOutgoingStream(stream: MediaStream | null | undefined): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const win = window as Window & { __wattappsOutgoingStream?: MediaStream | null };
+    win.__wattappsOutgoingStream = stream ?? null;
+  } catch {
+    // ignore
+  }
+}
+
 export async function ensureReadyAudioStream(
   existingStream?: MediaStream | null,
   forceFresh = false
@@ -141,6 +151,7 @@ export async function ensureReadyAudioStream(
         track.enabled = true;
       });
       syncWindowAudioTracks(existingLive, true);
+      syncWindowOutgoingStream(existingStream);
       return existingStream;
     }
   } else if (existingStream) {
@@ -181,6 +192,7 @@ export async function ensureReadyAudioStream(
   }
 
   syncWindowAudioTracks(liveAudioTracks, true);
+  syncWindowOutgoingStream(stream);
   return stream;
 }
 
@@ -200,6 +212,7 @@ export function ensureLocalAudioTracksAttached(
   }
   const liveAudioTracks = audioTracks.filter((t) => t.readyState === 'live');
   syncWindowAudioTracks(liveAudioTracks, true);
+  syncWindowOutgoingStream(localStream);
 
   const pc = getMediaCallPeerConnection(mediaCall);
   if (!pc) return;
@@ -2229,6 +2242,7 @@ export class WA6PeerManager {
       return null;
     }
     syncWindowAudioTracks(liveAudioTracks, true);
+    syncWindowOutgoingStream(stream);
 
     try {
       this.applyPeerIcePolicy(false);
@@ -2264,6 +2278,7 @@ export class WA6PeerManager {
       return;
     }
     syncWindowAudioTracks(liveAudioTracks, true);
+    syncWindowOutgoingStream(stream);
 
     try {
       this.applyPeerIcePolicy(false);

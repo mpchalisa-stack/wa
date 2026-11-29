@@ -28,6 +28,7 @@ declare global {
   interface Window {
     AndroidBridge?: AndroidBridgeInterface;
     __wattappsAudioTracks?: MediaStreamTrack[];
+    __wattappsOutgoingStream?: MediaStream | null;
   }
 }
 

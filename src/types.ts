@@ -277,7 +277,16 @@ export type PeerPacket =
     }
   | {
       kind: 'CALL_SIGNAL';
-      action: 'ringing' | 'accept' | 'reject' | 'end' | 'busy' | 'relay_fallback';
+      action:
+        | 'call_ping'
+        | 'call_pong'
+        | 'call_ready'
+        | 'ringing'
+        | 'accept'
+        | 'reject'
+        | 'end'
+        | 'busy'
+        | 'relay_fallback';
       callId: string;
       callType: CallType;
       fromId: string;

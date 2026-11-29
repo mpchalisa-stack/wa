@@ -68,6 +68,7 @@ import {
   inspectMediaCallTransport,
   normalizePeerId,
   syncWindowAudioTracks,
+  syncWindowOutgoingStream,
 } from './lib/peerManager';
 import {
   initGlobalAudioUnlock,
@@ -453,6 +454,7 @@ export default function App() {
   const ringReadinessTimerRef = useRef<number | null>(null);
   const ringNotifiedCallIdsRef = useRef<Set<string>>(new Set());
   const micPrewarmInFlightRef = useRef<Promise<MediaStream | null> | null>(null);
+  const callPingWaitersRef = useRef<Map<string, () => void>>(new Map());
   const isIncomingCallOpenRef = useRef<boolean>(false);
   const incomingCallRingMetaRef = useRef<{
     callId: string;
@@ -1461,9 +1463,11 @@ export default function App() {
       remoteStreamRef.current = null;
       isSpeakerOnRef.current = true;
       isCallMutedRef.current = false;
+      callPingWaitersRef.current.clear();
       if (typeof window !== 'undefined') {
         window.__wattappsAudioTracks = [];
       }
+      syncWindowOutgoingStream(null);
       attachRemoteCallAudioStream(null);
       setAndroidBridgeCallAudioMode(false);
       setActiveCallUI(null);
@@ -1782,9 +1786,8 @@ export default function App() {
     [setPersistentIncomingCall]
   );
 
-  // Mulai dering & notifyAppReadyForCall() HANYA setelah seluruh parameter terpenuhi:
-  // (a) PeerJS / signaling open & terhubung, (b) stream mikrofon lokal aktif (live & enabled) + terpasang ke call/sender,
-  // (c) elemen <audio id="remoteAudio"> siap (muted=false, volume=1), (d) UI/layar panggilan masuk sudah tampil penuh.
+  // Siapkan koneksi PeerJS, stream mikrofon lokal, <audio id="remoteAudio">, serta picu dering & AndroidBridge
+  // tanpa memblokir notifikasi/dering panggilan masuk bila pre-warm mikrofon belum selesai atau izin belum diberikan.
   const prepareIncomingCallReady = useCallback(
     async (
       expectedCallId?: string,
@@ -1824,115 +1827,20 @@ export default function App() {
 
       // (a) Pastikan instance PeerJS / signaling berstatus open & connected
       const manager = peerManagerRef.current;
-      let signalingReady = Boolean(manager && manager.isSignalingReady());
-      if (!signalingReady && manager) {
+      if (manager && !manager.isSignalingReady()) {
         try {
           await Promise.race([
-            manager.ensurePeerOpen(3500),
+            manager.ensurePeerOpen(2500),
             wakeAndSyncPeerRef.current(true).catch(() => {}),
           ]);
         } catch {
-          // retry via readiness loop
+          // lanjutkan agar notifikasi & layar dering tidak tertahan
         }
-        signalingReady = manager.isSignalingReady();
       }
 
       if (!isStillRinging()) return;
 
-      // (b) Pastikan stream mikrofon lokal aktif (readyState === 'live' & enabled === true) & tersimpan/terpasang
-      let activeMicStream: MediaStream | null =
-        callRuntimeRef.current?.localStream || prewarmedCallStreamRef.current || null;
-      const hasLivePrewarmed = Boolean(
-        activeMicStream &&
-          activeMicStream.getAudioTracks().some((t) => t.readyState === 'live')
-      );
-
-      if (!hasLivePrewarmed) {
-        if (!micPrewarmInFlightRef.current) {
-          micPrewarmInFlightRef.current = ensureReadyAudioStream(null, true)
-            .then((stream) => {
-              stream.getAudioTracks().forEach((t) => {
-                t.enabled = true;
-              });
-              return stream;
-            })
-            .catch((err) => {
-              console.warn('[WattappsAU Call] Pra-cek mikrofon panggilan masuk gagal/ditunda:', err);
-              return null;
-            })
-            .finally(() => {
-              micPrewarmInFlightRef.current = null;
-            });
-        }
-        activeMicStream = await micPrewarmInFlightRef.current;
-      }
-
-      if (!isStillRinging()) {
-        if (activeMicStream && !callRuntimeRef.current && !prewarmedCallStreamRef.current) {
-          activeMicStream.getTracks().forEach((t) => {
-            try {
-              t.stop();
-            } catch {
-              // ignore
-            }
-          });
-        }
-        return;
-      }
-
-      let micReady = false;
-      if (activeMicStream) {
-        const liveAudioTracks = activeMicStream
-          .getAudioTracks()
-          .filter((t) => t.readyState === 'live');
-        liveAudioTracks.forEach((t) => {
-          t.enabled = true;
-        });
-
-        if (liveAudioTracks.length > 0) {
-          prewarmedCallStreamRef.current = activeMicStream;
-          syncWindowAudioTracks(liveAudioTracks, true);
-
-          const currentRt = callRuntimeRef.current;
-          if (currentRt && currentRt.direction === 'incoming') {
-            currentRt.localStream = activeMicStream;
-          }
-
-          const activeMediaCall = currentRt?.mediaCall || incomingCallRef.current?.call || null;
-          if (activeMediaCall) {
-            const pc = getMediaCallPeerConnection(activeMediaCall);
-            if (pc) {
-              ensureLocalAudioTracksAttached(activeMediaCall, activeMicStream, false);
-              const audioSenderReady =
-                typeof pc.getSenders === 'function'
-                  ? pc
-                      .getSenders()
-                      .some(
-                        (s) =>
-                          s.track?.kind === 'audio' &&
-                          s.track.readyState === 'live' &&
-                          s.track.enabled === true
-                      )
-                  : true;
-              micReady = audioSenderReady;
-            } else {
-              // MediaConnection masuk sebelum call.answer(localStream): stream aktif siap dipasang saat answer()
-              micReady = liveAudioTracks.some((t) => t.readyState === 'live' && t.enabled === true);
-            }
-          } else {
-            micReady = liveAudioTracks.some((t) => t.readyState === 'live' && t.enabled === true);
-          }
-
-          const resolvedCallId = expectedCallId || currentRt?.callId || incomingCallRef.current?.callId;
-          setActiveCallUI((prev) =>
-            prev && (!resolvedCallId || prev.callId === resolvedCallId) && prev.phase === 'incoming'
-              ? { ...prev, localStream: activeMicStream }
-              : prev
-          );
-        }
-      }
-
-      // (c) Pastikan elemen <audio id="remoteAudio"> siap (muted = false, volume = 1)
+      // (b) Pastikan elemen <audio id="remoteAudio"> siap (muted = false, volume = 1)
       const audioEl =
         remoteCallAudioRef.current ||
         (typeof document !== 'undefined'
@@ -1942,9 +1850,93 @@ export default function App() {
         audioEl.muted = false;
         audioEl.volume = 1.0;
       }
-      const audioElReady = Boolean(audioEl && audioEl.muted === false && audioEl.volume === 1);
 
-      // (d) Tunggu 1 animation frame lalu verifikasi layar panggilan masuk sudah tampil penuh di DOM
+      // (c) Jalankan pre-warm mikrofon di latar belakang agar track siap dipakai saat user menekan Angkat
+      const runMicPrewarm = async () => {
+        let activeMicStream: MediaStream | null =
+          callRuntimeRef.current?.localStream || prewarmedCallStreamRef.current || null;
+        const hasLivePrewarmed = Boolean(
+          activeMicStream &&
+            activeMicStream.getAudioTracks().some((t) => t.readyState === 'live')
+        );
+
+        if (!hasLivePrewarmed) {
+          if (!micPrewarmInFlightRef.current) {
+            micPrewarmInFlightRef.current = ensureReadyAudioStream(null, true)
+              .then((stream) => {
+                stream.getAudioTracks().forEach((t) => {
+                  t.enabled = true;
+                });
+                return stream;
+              })
+              .catch((err) => {
+                console.warn('[WattappsAU Call] Pra-cek mikrofon panggilan masuk gagal/ditunda:', err);
+                return null;
+              })
+              .finally(() => {
+                micPrewarmInFlightRef.current = null;
+              });
+          }
+          activeMicStream = await micPrewarmInFlightRef.current;
+        }
+
+        if (!isStillRinging()) {
+          if (activeMicStream && !callRuntimeRef.current && !prewarmedCallStreamRef.current) {
+            activeMicStream.getTracks().forEach((t) => {
+              try {
+                t.stop();
+              } catch {
+                // ignore
+              }
+            });
+          }
+          return;
+        }
+
+        if (activeMicStream) {
+          const liveAudioTracks = activeMicStream
+            .getAudioTracks()
+            .filter((t) => t.readyState === 'live');
+          liveAudioTracks.forEach((t) => {
+            t.enabled = true;
+          });
+
+          if (liveAudioTracks.length > 0) {
+            prewarmedCallStreamRef.current = activeMicStream;
+            syncWindowAudioTracks(liveAudioTracks, true);
+            syncWindowOutgoingStream(activeMicStream);
+
+            const currentRt = callRuntimeRef.current;
+            if (currentRt && currentRt.direction === 'incoming') {
+              currentRt.localStream = activeMicStream;
+            }
+
+            const activeMediaCall = currentRt?.mediaCall || incomingCallRef.current?.call || null;
+            if (activeMediaCall && getMediaCallPeerConnection(activeMediaCall)) {
+              ensureLocalAudioTracksAttached(activeMediaCall, activeMicStream, false);
+            }
+
+            const resolvedCallId = expectedCallId || currentRt?.callId || incomingCallRef.current?.callId;
+            setActiveCallUI((prev) =>
+              prev && (!resolvedCallId || prev.callId === resolvedCallId) && prev.phase === 'incoming'
+                ? { ...prev, localStream: activeMicStream }
+                : prev
+            );
+          }
+        }
+      };
+
+      // Tunggu maksimal 350ms untuk mic pre-warm cepat, tetapi jangan biarkan izin/mic memblokir dering & notifikasi panggilan
+      await Promise.race([
+        runMicPrewarm(),
+        new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 350);
+        }),
+      ]);
+
+      if (!isStillRinging()) return;
+
+      // (d) Tunggu 1 animation frame agar layar panggilan masuk tampil di DOM
       await new Promise<void>((resolve) => {
         if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
           window.requestAnimationFrame(() => resolve());
@@ -1955,81 +1947,78 @@ export default function App() {
 
       if (!isStillRinging()) return;
 
-      const uiFullscreenReady = Boolean(
-        isIncomingCallOpenRef.current &&
-          (typeof document === 'undefined' ||
-            document.querySelector('[data-wattapps-call-screen="incoming"]'))
-      );
-
-      if (signalingReady && micReady && audioElReady && uiFullscreenReady) {
-        const meta =
-          incomingCallRingMetaRef.current ||
-          (incomingCallRef.current
+      if (!isIncomingCallOpenRef.current) {
+        forceShowIncomingCallModal(
+          ringMetaOverride
             ? {
-                callId: incomingCallRef.current.callId,
-                callerId: incomingCallRef.current.callerId,
-                callerName: incomingCallRef.current.callerName,
-                callerAvatar: incomingCallRef.current.callerAvatar,
-                callType: incomingCallRef.current.isVideo ? ('video' as CallType) : ('audio' as CallType),
-                isVideo: incomingCallRef.current.isVideo,
+                callerId: ringMetaOverride.callerId,
+                callerName: ringMetaOverride.callerName,
+                callId: ringMetaOverride.callId,
+                callType: ringMetaOverride.callType,
+                isVideo: ringMetaOverride.isVideo,
               }
-            : pendingCallRef.current
-            ? {
-                callId: pendingCallRef.current.callId,
-                callerId: pendingCallRef.current.peerId,
-                callerName: pendingCallRef.current.peerName,
-                callerAvatar: pendingCallRef.current.peerAvatar,
-                callType: pendingCallRef.current.callType,
-                isVideo: pendingCallRef.current.callType === 'video',
-              }
-            : null);
+            : undefined
+        );
+      }
 
-        if (meta && !ringNotifiedCallIdsRef.current.has(meta.callId)) {
-          ringNotifiedCallIdsRef.current.add(meta.callId);
-          startIncomingRingtone();
-          notifyAndroidIncomingCallOnce(meta.callId, meta.callerName, meta.isVideo);
-          if (meta.callerId && meta.callerId !== 'android-fcm-call') {
-            showIncomingWebNotification({
-              title: meta.callerName,
-              body: meta.isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
-              icon: meta.callerAvatar || '/icon-512.png',
-              tag: `wattapps-call-${meta.callerId}`,
-              isCall: true,
-              data: {
-                action: 'ANSWER_CALL',
-                kind: 'call',
+      const meta =
+        incomingCallRingMetaRef.current ||
+        (incomingCallRef.current
+          ? {
+              callId: incomingCallRef.current.callId,
+              callerId: incomingCallRef.current.callerId,
+              callerName: incomingCallRef.current.callerName,
+              callerAvatar: incomingCallRef.current.callerAvatar,
+              callType: incomingCallRef.current.isVideo ? ('video' as CallType) : ('audio' as CallType),
+              isVideo: incomingCallRef.current.isVideo,
+            }
+          : pendingCallRef.current
+          ? {
+              callId: pendingCallRef.current.callId,
+              callerId: pendingCallRef.current.peerId,
+              callerName: pendingCallRef.current.peerName,
+              callerAvatar: pendingCallRef.current.peerAvatar,
+              callType: pendingCallRef.current.callType,
+              isVideo: pendingCallRef.current.callType === 'video',
+            }
+          : null);
+
+      if (meta && !ringNotifiedCallIdsRef.current.has(meta.callId)) {
+        ringNotifiedCallIdsRef.current.add(meta.callId);
+        startIncomingRingtone();
+        notifyAndroidIncomingCallOnce(meta.callId, meta.callerName, meta.isVideo);
+        if (meta.callerId && meta.callerId !== 'android-fcm-call') {
+          showIncomingWebNotification({
+            title: meta.callerName,
+            body: meta.isVideo ? 'Panggilan video WattappsAU' : 'Panggilan suara WattappsAU',
+            icon: meta.callerAvatar || '/icon-512.png',
+            tag: `wattapps-call-${meta.callerId}`,
+            isCall: true,
+            data: {
+              action: 'ANSWER_CALL',
+              kind: 'call',
+              callerId: meta.callerId,
+              callerName: meta.callerName,
+              callerAvatar: meta.callerAvatar,
+              fromId: meta.callerId,
+              fromName: meta.callerName,
+              callId: meta.callId,
+              callType: meta.callType,
+              isVideo: meta.isVideo,
+            },
+            onClick: () => {
+              forceShowIncomingCallModal({
                 callerId: meta.callerId,
                 callerName: meta.callerName,
-                callerAvatar: meta.callerAvatar,
-                fromId: meta.callerId,
-                fromName: meta.callerName,
                 callId: meta.callId,
                 callType: meta.callType,
                 isVideo: meta.isVideo,
-              },
-              onClick: () => {
-                forceShowIncomingCallModal({
-                  callerId: meta.callerId,
-                  callerName: meta.callerName,
-                  callId: meta.callId,
-                  callType: meta.callType,
-                  isVideo: meta.isVideo,
-                });
-              },
-            });
-          }
+              });
+            },
+          });
         }
-        notifyAndroidBridgeAppReadyForCall();
-        return;
       }
-
-      // Salah satu parameter belum terpenuhi -> tahan status siap dering dan periksa ulang hingga seluruh parameter terpenuhi
-      ringReadinessTimerRef.current = window.setTimeout(() => {
-        ringReadinessTimerRef.current = null;
-        if (isStillRinging()) {
-          void prepareIncomingCallReady(expectedCallId, ringMetaOverride);
-        }
-      }, 250);
+      notifyAndroidBridgeAppReadyForCall();
     },
     [forceShowIncomingCallModal, notifyAndroidIncomingCallOnce]
   );
@@ -2746,6 +2735,7 @@ export default function App() {
             presentPendingCallModal(pending);
             isIncomingCallOpenRef.current = true;
             setIsIncomingCallOpen(true);
+            notifyAndroidIncomingCallOnce(packet.callId, callerName, isVideo);
             void resolvePeerIdentity(cleanId, packet.fromName, true);
             if (pendingAction && Date.now() - pendingAction.timestamp <= 12000 && pendingAction.action === 'answer') {
               pendingAndroidCallActionRef.current = null;
@@ -2774,6 +2764,60 @@ export default function App() {
         }
 
         case 'CALL_SIGNAL': {
+          if (packet.action === 'call_ping') {
+            // Pre-warm diam-diam di perangkat lawan tanpa memunculkan UI/dering palsu
+            const cleanId = fromFullPeerId(fromId);
+            void (async () => {
+              try {
+                if (peerManagerRef.current && !peerManagerRef.current.isSignalingReady()) {
+                  await Promise.race([
+                    peerManagerRef.current.ensurePeerOpen(3000),
+                    wakeAndSyncPeerRef.current(true).catch(() => {}),
+                  ]);
+                }
+              } catch {
+                // ignore
+              }
+              try {
+                if (!callRuntimeRef.current) {
+                  const warm = await ensureReadyAudioStream(prewarmedCallStreamRef.current, false);
+                  warm.getAudioTracks().forEach((t) => {
+                    t.enabled = true;
+                  });
+                  prewarmedCallStreamRef.current = warm;
+                  syncWindowAudioTracks(warm.getAudioTracks(), true);
+                  syncWindowOutgoingStream(warm);
+                }
+              } catch {
+                // izin mic mungkin belum diberikan, tetap balas call_pong agar signaling tidak menunggu penuh
+              }
+              peerManagerRef.current?.sendPacket(cleanId, {
+                kind: 'CALL_SIGNAL',
+                action: 'call_pong',
+                callId: packet.callId,
+                callType: packet.callType,
+                fromId: me.id,
+                fromName: me.name,
+                fromAvatar: me.avatar,
+              });
+            })();
+            break;
+          }
+
+          if (packet.action === 'call_pong' || packet.action === 'call_ready') {
+            const waiterByCall = callPingWaitersRef.current.get(packet.callId);
+            if (waiterByCall) {
+              callPingWaitersRef.current.delete(packet.callId);
+              waiterByCall();
+            }
+            const waiterByPeer = callPingWaitersRef.current.get(`peer:${fromId}`);
+            if (waiterByPeer) {
+              callPingWaitersRef.current.delete(`peer:${fromId}`);
+              waiterByPeer();
+            }
+            break;
+          }
+
           const rt = callRuntimeRef.current;
           const pending = pendingCallRef.current;
           const ic = incomingCallRef.current;
@@ -2905,6 +2949,7 @@ export default function App() {
       finalizeCall,
       presentPendingCallModal,
       prepareIncomingCallReady,
+      notifyAndroidIncomingCallOnce,
       bindOutgoingMediaCall,
       showToast,
       markMessageConfirmedBlueTick,
@@ -3205,6 +3250,7 @@ export default function App() {
       isIncomingCallOpenRef.current = true;
       setIsIncomingCallOpen(true);
       setIncomingCallModalForceTick((n) => n + 1);
+      notifyAndroidIncomingCallOnce(callId, callerName, isVideo);
 
       if (unansweredCallTimerRef.current !== null) {
         window.clearTimeout(unansweredCallTimerRef.current);
@@ -3264,6 +3310,7 @@ export default function App() {
       attachRemoteCallAudioStream,
       bindMediaCallDiagnostics,
       finalizeCall,
+      notifyAndroidIncomingCallOnce,
       prepareIncomingCallReady,
       schedulePostConnectAudioVerification,
       setPersistentIncomingCall,
@@ -3998,6 +4045,7 @@ export default function App() {
           presentPendingCallModal(pending);
           isIncomingCallOpenRef.current = true;
           setIsIncomingCallOpen(true);
+          notifyAndroidIncomingCallOnce(callId, callerName, isVideo);
           void resolvePeerIdentity(cleanId, signal.fromName, true);
           if (wakeRingtoneTimerRef.current !== null) {
             window.clearTimeout(wakeRingtoneTimerRef.current);
@@ -4797,6 +4845,7 @@ export default function App() {
       presentPendingCallModal(pending);
       isIncomingCallOpenRef.current = true;
       setIsIncomingCallOpen(true);
+      notifyAndroidIncomingCallOnce(callId, resolvedCallerName, isVideo);
 
       if (wakeRingtoneTimerRef.current !== null) {
         window.clearTimeout(wakeRingtoneTimerRef.current);
@@ -4816,6 +4865,27 @@ export default function App() {
         callType,
         isVideo,
       });
+    };
+
+    const onAndroidPreparePeerCall = () => {
+      // Pre-warm diam-diam PeerJS & mikrofon saat Android membangunkan WebView sebelum sinyal panggilan masuk tiba
+      void wakeAndSyncPeer(true);
+      if (peerManagerRef.current && !peerManagerRef.current.isSignalingReady()) {
+        void peerManagerRef.current.ensurePeerOpen(4000);
+      }
+      if (!callRuntimeRef.current) {
+        void ensureReadyAudioStream(prewarmedCallStreamRef.current, false)
+          .then((warm) => {
+            if (callRuntimeRef.current) return;
+            warm.getAudioTracks().forEach((t) => {
+              t.enabled = true;
+            });
+            prewarmedCallStreamRef.current = warm;
+            syncWindowAudioTracks(warm.getAudioTracks(), true);
+            syncWindowOutgoingStream(warm);
+          })
+          .catch(() => {});
+      }
     };
 
     const onAndroidAnswerCall = () => {
@@ -4888,10 +4958,12 @@ export default function App() {
       }
     };
 
+    window.addEventListener('android-prepare-peer-call', onAndroidPreparePeerCall);
     window.addEventListener('android-incoming-call', onAndroidIncomingCall);
     window.addEventListener('android-answer-call', onAndroidAnswerCall);
     window.addEventListener('android-decline-call', onAndroidDeclineCall);
     return () => {
+      window.removeEventListener('android-prepare-peer-call', onAndroidPreparePeerCall);
       window.removeEventListener('android-incoming-call', onAndroidIncomingCall);
       window.removeEventListener('android-answer-call', onAndroidAnswerCall);
       window.removeEventListener('android-decline-call', onAndroidDeclineCall);
@@ -4907,6 +4979,7 @@ export default function App() {
     setPersistentIncomingCall,
     finalizeCall,
     wakeAndSyncPeer,
+    notifyAndroidIncomingCallOnce,
     prepareIncomingCallReady,
   ]);
 
@@ -5432,7 +5505,7 @@ export default function App() {
       return;
     }
 
-    // 1. Pastikan instance PeerJS / signaling berstatus open & connected sebelum mengambil stream / peer.call()
+    // 1. Pastikan instance PeerJS / signaling berstatus open & connected sebelum ping & mengambil stream / peer.call()
     if (!manager.isSignalingReady()) {
       showToast('Menyambungkan ulang signaling PeerJS...');
       const signalingOk = await manager.ensurePeerOpen(6000);
@@ -5442,8 +5515,39 @@ export default function App() {
       }
     }
 
-    // 1. Ambil stream mikrofon baru langsung di awal fungsi menelepon keluar
-    // (sebelum membuat Peer connection / RTCPeerConnection / mengirim sinyal panggilan / mengubah mode audio Android)
+    const callId = generateUid('call');
+
+    // Kirim ping / pre-warm ke perangkat lawan bicara terlebih dahulu melalui jalur sinyal/PeerJS data
+    // dan tunggu balasan call_pong / call_ready maksimal 1500 ms sebelum melanjutkan panggilan
+    const waitForCallPingAck = (): Promise<boolean> =>
+      new Promise((resolve) => {
+        let settled = false;
+        const finish = (ack: boolean) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timerId);
+          callPingWaitersRef.current.delete(callId);
+          callPingWaitersRef.current.delete(`peer:${peerId}`);
+          resolve(ack);
+        };
+        const timerId = window.setTimeout(() => finish(false), 1500);
+        callPingWaitersRef.current.set(callId, () => finish(true));
+        callPingWaitersRef.current.set(`peer:${peerId}`, () => finish(true));
+
+        manager.ensureConnection(peerId, true);
+        void manager.ensureOpenConnection(peerId, 800);
+        manager.sendPacket(peerId, {
+          kind: 'CALL_SIGNAL',
+          action: 'call_ping',
+          callId,
+          callType,
+          fromId: profile.id,
+          fromName: profile.name,
+          fromAvatar: profile.avatar,
+        });
+      });
+
+    // 2. Ambil stream mikrofon baru langsung sambil menjalankan call_ping/pre-warm (maks 1500 ms)
     stopAllCallRingtones();
     pauseKeepAliveForCall();
     attachRemoteCallAudioStream(null);
@@ -5461,6 +5565,8 @@ export default function App() {
         }
       });
     }
+
+    const pingAckPromise = waitForCallPingAck();
 
     let localStream: MediaStream;
     try {
@@ -5511,7 +5617,11 @@ export default function App() {
         throw new Error('Track audio mikrofon tidak aktif.');
       }
       syncWindowAudioTracks(liveAudioTracks, true);
+      syncWindowOutgoingStream(localStream);
     } catch {
+      callPingWaitersRef.current.delete(callId);
+      callPingWaitersRef.current.delete(`peer:${peerId}`);
+      syncWindowOutgoingStream(null);
       closeCallAudioContext();
       setAndroidBridgeCallAudioMode(false);
       resumeKeepAliveAfterCall();
@@ -5523,7 +5633,10 @@ export default function App() {
       return;
     }
 
-    // 2. Setelah stream mikrofon baru dipastikan live & enabled, pastikan elemen <audio id="remoteAudio"> siap (muted=false, volume=1),
+    // Tunggu hasil call_ping/call_pong (maks 1500 ms; bila timeout tetap lanjut agar panggilan tidak tertahan)
+    await pingAckPromise;
+
+    // 3. Setelah stream mikrofon baru dipastikan live & enabled, pastikan elemen <audio id="remoteAudio"> siap (muted=false, volume=1),
     // aktifkan AudioContext & mode audio komunikasi Android
     const remoteAudioEl =
       remoteCallAudioRef.current ||
@@ -5542,6 +5655,7 @@ export default function App() {
       const stillOpen = await manager.ensurePeerOpen(5000);
       if (!stillOpen) {
         localStream.getTracks().forEach((t) => t.stop());
+        syncWindowOutgoingStream(null);
         closeCallAudioContext();
         setAndroidBridgeCallAudioMode(false);
         resumeKeepAliveAfterCall();
@@ -5550,13 +5664,12 @@ export default function App() {
       }
     }
 
-    const callId = generateUid('call');
     const contact = contacts.find((c) => normalizePeerId(c.id) === peerId);
     const peerName = getTrustedPeerName(peerId, contact?.name);
     const peerAvatar = contact?.avatar || '';
     void resolvePeerIdentity(peerId, contact?.name, true);
 
-    // 3. Kirim sinyal FCM, ntfy wake, CALL_REQUEST, lalu buka MediaConnection dengan stream mikrofon baru tersebut
+    // 4. Kirim sinyal FCM, ntfy wake, CALL_REQUEST, lalu buka MediaConnection dengan stream mikrofon baru tersebut
     void sendFcmPushToUser({
       targetUserId: peerId,
       type: 'call',
@@ -5597,16 +5710,15 @@ export default function App() {
 
     if (!manager.isPeerOnline(peerId)) {
       showToast(`Sinyal bangun panggilan dikirim ke ${peerName} via ntfy`);
-    } else {
-      manager.sendPacket(peerId, {
-        kind: 'CALL_REQUEST',
-        callId,
-        callType,
-        fromId: profile.id,
-        fromName: profile.name,
-        fromAvatar: profile.avatar,
-      });
     }
+    manager.sendPacket(peerId, {
+      kind: 'CALL_REQUEST',
+      callId,
+      callType,
+      fromId: profile.id,
+      fromName: profile.name,
+      fromAvatar: profile.avatar,
+    });
 
     const mediaCall = manager.startMediaCall(peerId, localStream, {
       callId,
@@ -5765,10 +5877,12 @@ export default function App() {
         track.enabled = true;
       });
       syncWindowAudioTracks(liveLocalAudioTracks, true);
+      syncWindowOutgoingStream(localStream);
 
       // Mikrofon aktif sudah siap: matikan dering/getar native Android & tutup notifikasi panggilan masuk
       notifyAndroidBridgeAnswerCallAudioReady();
       clearAndroidIncomingCallNotice();
+      unlockRemoteAudioElement();
 
       // Baca ulang seluruh ref terbaru SETELAH await getUserMedia agar tidak basi bila mediaCall baru saja tiba
       const latestRt = callRuntimeRef.current;
