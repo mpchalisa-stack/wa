@@ -182,7 +182,7 @@ jobs:
 
               private void showPushNotification(String type, String title, String body) {
                   boolean isCall = "call".equalsIgnoreCase(type);
-                  String channelId = isCall ? "wattappsau_incoming_call_v5" : "wattappsau_incoming_msg_v5";
+                  String channelId = isCall ? "wattappsau_incoming_call_v6" : "wattappsau_incoming_msg_v6";
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm == null) return;
 
@@ -190,7 +190,7 @@ jobs:
                       NotificationChannel ch = new NotificationChannel(
                           channelId,
                           isCall ? "Panggilan Masuk WattappsAU" : "Pesan Masuk WattappsAU",
-                          isCall ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH
+                          NotificationManager.IMPORTANCE_HIGH
                       );
                       ch.enableVibration(!isCall);
                       ch.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
@@ -214,14 +214,11 @@ jobs:
                   }
 
                   Intent intent = new Intent(this, MainActivity.class);
-                  intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                  intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                   if (isCall) {
                       intent.setAction("ACTION_INCOMING_CALL");
                       intent.putExtra("caller_name", title);
                       intent.putExtra("call_type", "voice");
-                      try {
-                          startActivity(intent);
-                      } catch (Exception ignored) {}
                   }
                   PendingIntent pi = PendingIntent.getActivity(
                       this, (int) System.currentTimeMillis(), intent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
@@ -231,7 +228,7 @@ jobs:
                       .setSmallIcon(isCall ? android.R.drawable.sym_call_incoming : android.R.drawable.stat_notify_chat)
                       .setContentTitle(title)
                       .setContentText(body)
-                      .setPriority(isCall ? NotificationCompat.PRIORITY_LOW : NotificationCompat.PRIORITY_HIGH)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
                       .setCategory(isCall ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_MESSAGE)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setSound(isCall ? null : android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION))
@@ -337,7 +334,6 @@ jobs:
           package mil.tniau.diskomlekau.wattappsau;
 
           import android.Manifest;
-          import android.app.ActivityManager;
           import android.app.DownloadManager;
           import android.app.KeyguardManager;
           import android.app.NotificationChannel;
@@ -393,12 +389,13 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
               private static final int REQ_PERMS = 1001;
-              private static final String CALL_CHANNEL_ID = "wattappsau_incoming_call_v5";
-              private static final String MSG_CHANNEL_ID = "wattappsau_incoming_msg_v5";
+              private static final String CALL_CHANNEL_ID = "wattappsau_incoming_call_v6";
+              private static final String MSG_CHANNEL_ID = "wattappsau_incoming_msg_v6";
               private static final int CALL_NOTIF_ID = 202;
               private static int msgNotifCounter = 300;
               private Ringtone currentRingtone;
               private boolean isCallRinging = false;
+              private String callState = "IDLE";
               private final Handler ringHandler = new Handler(Looper.getMainLooper());
               private Runnable ringRunnable;
 
@@ -439,18 +436,6 @@ jobs:
                           WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
                       );
                   }
-              }
-
-              private void bringActivityToFrontForIncomingCall() {
-                  enableLockScreenDisplay();
-                  wakeScreenBriefly(25000);
-                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  try {
-                      ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-                      if (am != null) {
-                          am.moveTaskToFront(getTaskId(), ActivityManager.MOVE_TASK_WITH_HOME);
-                      }
-                  } catch (Exception ignored) {}
               }
 
               private void setupBackButtonHandler() {
@@ -529,6 +514,10 @@ jobs:
               }
 
               private void startRingtoneAndVibration() {
+                  if (!"RINGING".equals(callState)) {
+                      forceStopAllRingersAndNotifications();
+                      return;
+                  }
                   isCallRinging = true;
                   try {
                       Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
@@ -581,6 +570,7 @@ jobs:
               }
 
               private void switchToCommunicationAudio() {
+                  callState = "CONNECTED";
                   forceStopAllRingersAndNotifications();
                   try {
                       AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
@@ -618,7 +608,11 @@ jobs:
               private void handleCallActionIntent(Intent intent) {
                   if (intent == null) return;
                   String action = intent.getAction();
-                  if ("ACTION_INCOMING_CALL".equals(action) || "ACTION_PREPARE_PEER_CALL".equals(action)) {
+                  if ("ACTION_INCOMING_CALL".equals(action)) {
+                      if ("CONNECTED".equals(callState)) return;
+                      callState = "RINGING";
+                      enableLockScreenDisplay();
+                      wakeScreenBriefly(20000);
                       String caller = intent.getStringExtra("caller_name");
                       String type = intent.getStringExtra("call_type");
                       displayIncomingCallNotification(caller, type);
@@ -634,6 +628,7 @@ jobs:
                           );
                       }
                   } else if ("ACTION_DECLINE_CALL".equals(action)) {
+                      callState = "ENDED";
                       forceStopAllRingersAndNotifications();
                       if (bridge != null && bridge.getWebView() != null) {
                           bridge.getWebView().post(() ->
@@ -836,13 +831,20 @@ jobs:
 
                   @JavascriptInterface
                   public void showIncomingCall(String callerName, String callType) {
-                      runOnUiThread(() -> displayIncomingCallNotification(callerName, callType));
+                      runOnUiThread(() -> {
+                          if ("CONNECTED".equals(callState)) return;
+                          callState = "RINGING";
+                          displayIncomingCallNotification(callerName, callType);
+                      });
                   }
 
                   @JavascriptInterface
                   public void notifyAppReadyForCall() {
                       runOnUiThread(() -> {
-                          bringActivityToFrontForIncomingCall();
+                          if (!"RINGING".equals(callState)) {
+                              forceStopAllRingersAndNotifications();
+                              return;
+                          }
                           isCallRinging = true;
                           if (currentRingtone == null || !currentRingtone.isPlaying()) {
                               startRingtoneAndVibration();
@@ -852,15 +854,15 @@ jobs:
 
                   @JavascriptInterface
                   public void answerCallAudioReady() {
-                      runOnUiThread(() -> {
-                          forceStopAllRingersAndNotifications();
-                          switchToCommunicationAudio();
-                      });
+                      runOnUiThread(() -> switchToCommunicationAudio());
                   }
 
                   @JavascriptInterface
                   public void dismissIncomingCall() {
-                      runOnUiThread(() -> forceStopAllRingersAndNotifications());
+                      runOnUiThread(() -> {
+                          callState = "ENDED";
+                          forceStopAllRingersAndNotifications();
+                      });
                   }
 
                   @JavascriptInterface
@@ -870,15 +872,17 @@ jobs:
               }
 
               private void displayIncomingCallNotification(String callerName, String callType) {
-                  bringActivityToFrontForIncomingCall();
+                  if (!"RINGING".equals(callState)) return;
+                  wakeScreenBriefly(20000);
+                  enableLockScreenDisplay();
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   isCallRinging = true;
-
-                  String safeCaller = callerName != null ? callerName.replace("\\", "\\\\").replace("'", "\\'") : "Panggilan Masuk";
-                  String safeType = callType != null ? callType.replace("\\", "\\\\").replace("'", "\\'") : "voice";
 
                   if (bridge != null && bridge.getWebView() != null) {
                       bridge.getWebView().onResume();
                       bridge.getWebView().resumeTimers();
+                      String safeCaller = callerName != null ? callerName.replace("\\", "\\\\").replace("'", "\\'") : "Panggilan Masuk";
+                      String safeType = callType != null ? callType.replace("\\", "\\\\").replace("'", "\\'") : "voice";
                       bridge.getWebView().post(() ->
                           bridge.getWebView().evaluateJavascript(
                               "window.dispatchEvent(new CustomEvent('android-incoming-call', { detail: { caller: '" + safeCaller + "', type: '" + safeType + "' } }));",
@@ -887,25 +891,25 @@ jobs:
                       );
                   }
 
-                  Intent openAppIntent = new Intent(this, MainActivity.class);
-                  openAppIntent.setAction("ACTION_INCOMING_CALL");
-                  openAppIntent.putExtra("caller_name", callerName);
-                  openAppIntent.putExtra("call_type", callType);
-                  openAppIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                  PendingIntent openAppPending = PendingIntent.getActivity(
-                      this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
+                  Intent fullScreenIntent = new Intent(this, MainActivity.class);
+                  fullScreenIntent.setAction("ACTION_INCOMING_CALL");
+                  fullScreenIntent.putExtra("caller_name", callerName);
+                  fullScreenIntent.putExtra("call_type", callType);
+                  fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent fullScreenPending = PendingIntent.getActivity(
+                      this, 0, fullScreenIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
                   );
 
                   Intent answerIntent = new Intent(this, MainActivity.class);
                   answerIntent.setAction("ACTION_ANSWER_CALL");
-                  answerIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                  answerIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                   PendingIntent answerPending = PendingIntent.getActivity(
                       this, 1, answerIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
                   );
 
                   Intent declineIntent = new Intent(this, MainActivity.class);
                   declineIntent.setAction("ACTION_DECLINE_CALL");
-                  declineIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                  declineIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                   PendingIntent declinePending = PendingIntent.getActivity(
                       this, 2, declineIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
                   );
@@ -917,29 +921,23 @@ jobs:
                       .setSmallIcon(android.R.drawable.sym_call_incoming)
                       .setContentTitle(title)
                       .setContentText(text)
-                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
                       .setCategory(NotificationCompat.CATEGORY_CALL)
                       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                       .setSound(null)
                       .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
                       .setAutoCancel(true)
                       .setOngoing(true)
-                      .setFullScreenIntent(openAppPending, true)
+                      .setFullScreenIntent(fullScreenPending, true)
                       .addAction(android.R.drawable.ic_menu_call, "TERIMA", answerPending)
                       .addAction(android.R.drawable.ic_menu_close_clear_cancel, "TOLAK", declinePending);
 
                   NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
                   if (nm != null) nm.notify(CALL_NOTIF_ID, builder.build());
 
-                  if (!isFinishing() && !hasWindowFocus()) {
-                      try {
-                          startActivity(openAppIntent);
-                      } catch (Exception ignored) {}
-                  }
-
                   if (ringRunnable != null) ringHandler.removeCallbacks(ringRunnable);
                   ringRunnable = () -> {
-                      if (isCallRinging) {
+                      if (isCallRinging && "RINGING".equals(callState)) {
                           startRingtoneAndVibration();
                       }
                   };
@@ -998,9 +996,9 @@ jobs:
                       NotificationChannel callChannel = new NotificationChannel(
                           CALL_CHANNEL_ID,
                           "Panggilan Masuk WattappsAU",
-                          NotificationManager.IMPORTANCE_LOW
+                          NotificationManager.IMPORTANCE_HIGH
                       );
-                      callChannel.setDescription("Status panggilan masuk aplikasi WattappsAU");
+                      callChannel.setDescription("Notifikasi panggilan masuk aplikasi WattappsAU");
                       callChannel.setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC);
                       callChannel.enableVibration(false);
                       callChannel.setSound(null, null);
@@ -1092,7 +1090,6 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-              <uses-permission android:name="android.permission.REORDER_TASKS" />
             `;
             const services = `
               <service
